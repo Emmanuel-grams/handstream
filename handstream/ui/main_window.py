@@ -1,0 +1,1454 @@
+"""The window: setup steps until the phone is streaming, then the phone with its controls."""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes
+import logging
+import sys
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import numpy as np
+from PySide6.QtCore import (
+    QBuffer,
+    QEvent,
+    QIODevice,
+    QMimeData,
+    QPoint,
+    QRect,
+    QRectF,
+    QSettings,
+    QSize,
+    QStandardPaths,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QCloseEvent,
+    QColor,
+    QCursor,
+    QFont,
+    QFontDatabase,
+    QGuiApplication,
+    QIcon,
+    QIconEngine,
+    QImage,
+    QPainter,
+    QPixmap,
+    QTransform,
+)
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..backends.base import Button, Capability, ClipboardContent, Phase, PhoneInfo, Status, StreamInfo
+from ..core import keymap, ocr
+from ..core.session import Exact, Quality, Session, Stats
+from .preferences import (
+    APP_NAME,
+    TRAY_HINT_SHOWN,
+    SettingsDialog,
+    close_to_tray,
+    tray_when_ended,
+)
+from .video_view import VideoView, is_controls_key
+
+logger = logging.getLogger(__name__)
+
+# Windows' message while a window edge is dragged, and which edge (WMSZ_*).
+WM_SIZING = 0x0214
+_LEFT, _RIGHT, _TOP, _TOP_LEFT, _TOP_RIGHT, _BOTTOM, _BOTTOM_LEFT, _BOTTOM_RIGHT = range(1, 9)
+
+
+def keep_aspect(
+    rect: tuple[int, int, int, int], edge: int, extra: tuple[int, int], aspect: float
+) -> tuple[int, int, int, int]:
+    """The window rectangle (left, top, right, bottom) a drag of ``edge`` asks for, changed so the
+    picture keeps its shape. ``extra`` is the room the window has besides the picture (frame, title
+    bar, controls); ``aspect`` is the picture's width over its height. The opposite edge stays put."""
+    left, top, right, bottom = rect
+    width = max(1, right - left - extra[0])
+    height = max(1, bottom - top - extra[1])
+    if edge in (_LEFT, _RIGHT):
+        height = round(width / aspect)
+    elif edge in (_TOP, _BOTTOM):
+        width = round(height * aspect)
+    elif round(width / aspect) >= height:  # a corner: whichever way it was pulled further
+        height = round(width / aspect)
+    else:
+        width = round(height * aspect)
+    if edge in (_LEFT, _TOP_LEFT, _BOTTOM_LEFT):
+        left = right - width - extra[0]
+    else:
+        right = left + width + extra[0]
+    if edge in (_TOP, _TOP_LEFT, _TOP_RIGHT):
+        top = bottom - height - extra[1]
+    else:
+        bottom = top + height + extra[1]
+    return left, top, right, bottom
+
+STYLE = """
+QMainWindow, QWidget#body { background: #0e0f12; }
+QWidget { color: #e8e9ec; font-family: "Segoe UI"; font-size: 13px; }
+QWidget#rail { background: #15171c; border-left: 1px solid #23262d; }
+QWidget#strip { background: #15171c; border-top: 1px solid #23262d; }
+QToolButton { border: none; border-radius: 8px; padding: 0; background: transparent; color: #c3c6cd; }
+QToolButton:hover { background: #24272f; color: #ffffff; }
+QToolButton:pressed { background: #2e323c; }
+QToolButton:checked { background: rgba(59, 130, 196, 0.24); color: #8cc8ff; }
+QToolButton:checked:hover { background: rgba(59, 130, 196, 0.34); }
+QToolButton:disabled { color: #5d616b; }
+QToolButton:focus { outline: none; border: 1px solid #3b82c4; }
+QToolButton#seg { padding: 3px 10px; border-radius: 6px; color: #a9adb7; font-size: 12px; }
+QToolButton#seg:checked { background: #2a2e37; color: #ffffff; }
+QFrame#divider { background: #262a32; margin: 4px 0; }
+QLabel#muted { color: #969ba6; font-size: 12px; }
+QLabel#pill { border-radius: 9px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
+QLabel#title { font-size: 22px; font-weight: 600; }
+QLabel#text { color: #b7bbc5; font-size: 14px; }
+QLabel#note { color: #969ba6; font-size: 12px; border-left: 2px solid #2d3440; padding-left: 10px; }
+QPushButton { background: #0a6ed1; border: none; border-radius: 8px; padding: 10px 20px; font-weight: 600; }
+QPushButton:hover { background: #1a7fe3; }
+QPushButton:pressed { background: #085bb0; }
+QPushButton#link { background: transparent; color: #6cb4ff; padding: 4px 0; font-weight: 400; }
+QPushButton#link:hover { color: #9acbff; text-decoration: underline; }
+QToolButton#float { background: rgba(21, 23, 28, 200); border: 1px solid #343842; border-radius: 16px; }
+QToolButton#float:hover { background: #24272f; }
+QToolButton#float:checked { background: #14406b; border-color: #3b82c4; color: #8cc8ff; }
+QToolTip { background: #23262d; color: #e8e9ec; border: 1px solid #343842; padding: 4px 6px; }
+"""
+
+# (phase) -> title, body, button label, note
+PAGES: dict[Phase, tuple[str, str, str, str]] = {
+    Phase.SEARCHING: (
+        "Connect your iPhone",
+        "Plug it into this PC with a USB cable that carries data, then unlock it.",
+        "",
+        "Wi-Fi is off: Handstream only uses the cable. Turn on Wi-Fi with the button on the right once connected.",
+    ),
+    Phase.NEEDS_TRUST: (
+        "Trust this PC",
+        "Unlock the iPhone. Tap Trust on the message it shows, then enter your passcode on the phone.",
+        "",
+        "You can undo this later: Settings > General > Transfer or Reset iPhone > Reset > "
+        "Reset Location & Privacy.",
+    ),
+    Phase.NEEDS_UNLOCK: ("Unlock the iPhone", "Enter your passcode on the phone to continue.", "", ""),
+    Phase.NEEDS_DEVELOPER_MODE: (
+        "Turn on Developer Mode",
+        "On the iPhone, open Settings > Privacy & Security > Developer Mode and turn it on. The phone "
+        "restarts; unlock it and tap Turn On.\n\nIf you do not see Developer Mode there, use the button below first.",
+        "Show the Developer Mode switch",
+        "Why it is needed: the Apple services that let a computer see and control the screen only run in this "
+        "mode. What it changes: it lowers some of iOS's protections. A computer you have trusted can do more with "
+        "the phone over the cable, and apps signed for development can run. Turn it off again in the same place "
+        "when you are done.",
+    ),
+    Phase.NEEDS_DEVELOPER_IMAGE: (
+        "Install Apple's developer image",
+        "Screen sharing is part of a small Apple package (about 20 MB) that Xcode normally installs. Handstream can "
+        "install it for you.",
+        "Install it",
+        "It is downloaded from the public DeveloperDiskImage project on GitHub, and Apple's signing server "
+        "approves it for your phone, which involves sending Apple the phone's chip identifier. The iPhone checks "
+        "Apple's signature and refuses anything altered. It is not an app, and it only works while Developer "
+        "Mode is on.",
+    ),
+    Phase.WAITING_FOR_AIRPLAY: (
+        "Mirror with AirPlay",
+        "On the iPhone, open Control Center, tap Screen Mirroring, and choose Handstream. Enter this password "
+        "when the phone asks for it.",
+        "",
+        "AirPlay shows the screen and plays the sound; clicking, typing and the phone's clipboard need the cable "
+        "mode. The phone and this PC must be on the same network. If Handstream is missing from the list, allow "
+        "uxplay.exe in Windows Firewall when it asks.",
+    ),
+    Phase.CONNECTING: ("Connecting", "", "", ""),
+    Phase.BLOCKED: ("Screen sharing is paused", "", "", ""),
+    Phase.FAILED: ("That did not work", "", "", "Trying again automatically."),
+    Phase.CLOSED: ("Disconnected", "", "", ""),
+}
+
+
+_GAMUTS = {"displayP3": "Display P3", "sRGB": "sRGB", "extendedSRGB": "Extended sRGB"}
+
+
+def phone_details(info: Optional[PhoneInfo], stream: Optional[StreamInfo], monitor_hz: Optional[float]) -> str:
+    """What the info button shows. Plain text, one fact per line."""
+    if info is None:
+        return "No phone is connected."
+    lines = [f"{info.model_name} ({info.model})" if info.marketing_name and info.marketing_name != info.model else info.model]
+    lines.append(f"iOS {info.os_version}")
+    lines.append("")
+    if info.screen_size:
+        screen = f"Screen: {info.screen_size[0]} × {info.screen_size[1]}"
+        if info.refresh_rate:
+            screen += f" at {info.refresh_rate:g} Hz"
+        lines.append(screen)
+    if info.color_gamut:
+        lines.append(f"Colour: {_GAMUTS.get(info.color_gamut, info.color_gamut)}")
+    if info.diagonal_inches:
+        lines.append(f"Size: {info.diagonal_inches:.1f}-inch")
+    if stream is not None:
+        lines.append(
+            f"Stream from the phone: {stream.width} × {stream.height} at {stream.fps:g} fps,"
+            f" up to {stream.max_bitrate / 1e6:.1f} Mbps"
+        )
+    else:
+        lines.append("Stream from the phone: not started")
+    if monitor_hz:
+        lines.append(f"This PC's monitor: {monitor_hz:.0f} Hz")
+    if stream is not None and info.refresh_rate and stream.fps and info.refresh_rate > stream.fps:
+        lines.append("")
+        lines.append(
+            f"The phone streams at most {stream.fps:g} fps over its screen-sharing service, "
+            f"even though its screen runs at {info.refresh_rate:g} Hz."
+        )
+    return "\n".join(lines)
+
+
+def icon_font() -> str:
+    families = QFontDatabase.families()
+    return "Segoe Fluent Icons" if "Segoe Fluent Icons" in families else "Segoe MDL2 Assets"
+
+
+PIN, PINNED = 0xE718, 0xE841  # Segoe Fluent Icons: the pin, and the pin pressed in
+
+
+class Glyph(QIconEngine):
+    """A Segoe Fluent Icons glyph (or a few letters) painted as an icon, in the colour of its state:
+    a step dimmer than text at rest, white under the pointer, blue when on, faint when unavailable.
+
+    Painted without sub-pixel smoothing: as text, Windows' ClearType gave the icons colour fringes.
+    """
+
+    REST, HOVER, ON, DISABLED = "#c3c6cd", "#ffffff", "#8cc8ff", "#5d616b"
+
+    def __init__(self, glyph: int = 0, letters: str = "") -> None:
+        super().__init__()
+        self._glyph, self._letters = glyph, letters
+
+    def clone(self) -> "Glyph":
+        return Glyph(self._glyph, self._letters)
+
+    def paint(self, painter: QPainter, rect: QRect, mode: QIcon.Mode, state: QIcon.State) -> None:
+        if mode == QIcon.Mode.Disabled:
+            colour = self.DISABLED
+        elif state == QIcon.State.On:
+            colour = self.ON
+        elif mode in (QIcon.Mode.Active, QIcon.Mode.Selected):
+            colour = self.HOVER
+        else:
+            colour = self.REST
+        if self._letters:
+            font = QFont("Segoe UI")
+            font.setPixelSize(max(1, round(rect.height() * 0.78)))
+            font.setWeight(QFont.Weight.DemiBold)
+        else:
+            font = QFont(icon_font())
+            font.setPixelSize(max(1, min(rect.width(), rect.height())))
+        font.setStyleStrategy(QFont.StyleStrategy(QFont.StyleStrategy.NoFontMerging | QFont.StyleStrategy.NoSubpixelAntialias))
+        painter.save()
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        painter.setFont(font)
+        painter.setPen(QColor(colour))
+        painter.drawText(QRectF(rect).adjusted(-4, -4, 4, 4), Qt.AlignmentFlag.AlignCenter, self._letters or chr(self._glyph))
+        painter.restore()
+
+    def pixmap(self, size: QSize, mode: QIcon.Mode, state: QIcon.State) -> QPixmap:
+        return self.scaledPixmap(size, mode, state, 1.0)
+
+    def scaledPixmap(self, size: QSize, mode: QIcon.Mode, state: QIcon.State, scale: float) -> QPixmap:
+        pixmap = QPixmap(round(size.width() * scale), round(size.height() * scale))
+        pixmap.setDevicePixelRatio(scale)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        self.paint(painter, QRect(QPoint(0, 0), size), mode, state)
+        painter.end()
+        return pixmap
+
+
+def glyph_icon(glyph: int = 0, letters: str = "") -> QIcon:
+    return QIcon(Glyph(glyph, letters))
+SETUP_SIZE = QSize(560, 780)  # the window before a phone is mirrored
+
+
+SETTINGS_GLYPH = 0xE713
+
+
+class SetupPage(QWidget):
+    action = Signal()
+    switch_mode = Signal()
+    settings_requested = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("body")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(40, 40, 40, 40)
+        outer.addStretch(2)
+        self._title = QLabel(objectName="title", wordWrap=True)
+        self._text = QLabel(objectName="text", wordWrap=True)
+        self._button = QPushButton()
+        self._button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._button.clicked.connect(self.action)
+        self._note = QLabel(objectName="note", wordWrap=True)
+        self._switch = QPushButton(objectName="link")
+        self._switch.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._switch.clicked.connect(self.switch_mode)
+        # The words sit in a column of their own, at most 440 wide, in the middle of the page. Being
+        # a widget, the column is measured at the width it is drawn at, so no line is ever cut off.
+        box = QWidget()
+        box.setMaximumWidth(440)
+        column = QVBoxLayout(box)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(14)
+        for widget in (self._title, self._text, self._button, self._note, self._switch):
+            align = Qt.AlignmentFlag.AlignLeft if widget in (self._button, self._switch) else Qt.AlignmentFlag(0)
+            column.addWidget(widget, 0, align)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(box, 6)
+        row.addStretch(1)
+        outer.addLayout(row)
+        outer.addStretch(3)
+        # Made last, so it is last in the tab order: the window doesn't start with the focus on it.
+        self._gear = QToolButton(self)
+        self._gear.setFixedSize(36, 36)
+        self._gear.setIcon(glyph_icon(SETTINGS_GLYPH))
+        self._gear.setIconSize(QSize(16, 16))
+        self._gear.setToolTip("Settings")
+        self._gear.setAccessibleName("Settings")
+        self._gear.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self._gear.clicked.connect(self.settings_requested)
+
+    def show_status(self, status: Status) -> None:
+        title, text, button, note = PAGES.get(status.phase, ("", "", "", ""))
+        self._title.setText(title)
+        self._text.setText("\n\n".join(t for t in (text, status.detail) if t))
+        self._button.setText(button)
+        self._button.setVisible(bool(button))
+        self._note.setText(note)
+        self._note.setVisible(bool(note))
+
+    def set_switch_text(self, text: str) -> None:
+        self._switch.setText(text)
+        self._switch.setVisible(bool(text))
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._gear.move(self.width() - self._gear.width() - 12, 12)  # the top right corner, out of the way
+
+
+class MainWindow(QMainWindow):
+    closed = Signal()  # really closed, not to the notification area
+    _words_found = Signal(object, object, object)  # Exact, words, size
+    _selection_failed = Signal(str)
+    _saved = Signal(str)
+    _paste_ready = Signal(bool)
+
+    def __init__(
+        self,
+        session: Session,
+        settings: QSettings,
+        clipboard: Any = None,
+        modes: Optional[Callable[[str], tuple[Any, Any]]] = None,
+        tray: bool = False,
+        demo: bool = False,
+    ) -> None:
+        super().__init__()
+        self._modes = modes  # mode name -> (main connection, capture connection) factories
+        self._demo = demo
+        # The system clipboard, unless a test hands in its own.
+        self._clipboard = clipboard if clipboard is not None else QGuiApplication.clipboard()
+        self._session = session
+        self._settings = settings
+        self._phase = Phase.SEARCHING
+        # The rail and the strip can be hidden (H or Esc). Full screen hides them too, and keeps its
+        # own choice, so leaving full screen brings back the window as it was.
+        self._controls_hidden = settings.value("controls_hidden", False, bool)
+        self._full_screen_controls = False
+        self._sized_for: Optional[tuple[int, int]] = None
+        # The window as it was for the setup page, before it took the phone's shape: it goes back to
+        # that when mirroring ends.
+        self._setup_size, self._setup_maximized, self._setup_kept = SETUP_SIZE, False, False
+        self._closing = False  # once closed, the connection's last news must not bring it back
+        self._quitting = False  # closing quits, whatever the settings say
+        self._in_tray = False  # hidden in the notification area, ready for the phone
+        self._paused = False  # the cable connection stopped while hidden; it starts again on opening
+        self._restarting = False  # this window restarted the connection: its stream ending is no news
+        self._settings_dialog: Optional[SettingsDialog] = None
+        self._intro: Optional[Any] = None
+        # A moment's interruption over the cable is not the end of mirroring.
+        self._end_timer = QTimer(self, singleShot=True, interval=1500)
+        self._end_timer.timeout.connect(self._ended_for_good)
+        self._worker = ThreadPoolExecutor(1, thread_name_prefix="ocr")
+        self.setWindowTitle(APP_NAME)
+        self.setStyleSheet(STYLE)
+
+        self.view = VideoView(session)
+        self._setup = SetupPage()
+        self._pages = QStackedWidget()
+        self._pages.addWidget(self._setup)
+        self._pages.addWidget(self.view)
+
+        body = QWidget(objectName="body")
+        outer = QVBoxLayout(body)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        row = QHBoxLayout()
+        row.setSpacing(0)
+        row.addWidget(self._pages, 1)
+        self._rail = self._build_rail()
+        row.addWidget(self._rail)
+        outer.addLayout(row, 1)
+        self._strip = self._build_strip()
+        outer.addWidget(self._strip)
+        self.setCentralWidget(body)
+        self._set_controls_visible(False)
+
+        session.status_changed.connect(self._on_status)
+        session.connected.connect(self._on_connected)
+        session.clipboard_received.connect(self._on_phone_clipboard)
+        session.notice.connect(self._toast)
+        session.stats_changed.connect(self._on_stats)
+        session.rotation_changed.connect(self._on_rotation)
+        session.frame_ready.connect(self._fit_once)
+        self._setup.action.connect(self._on_setup_action)
+        self._setup.switch_mode.connect(self._switch_mode)
+        self._setup.settings_requested.connect(self.show_settings)
+        self.view.paste_requested.connect(self._paste)
+        self.view.select_requested.connect(self._start_selection)
+        self.view.selection_ended.connect(lambda: self._select_button.setChecked(False))
+        self.view.text_selected.connect(self._on_text_selected)
+        self.view.shortcut.connect(self._on_shortcut)
+        self.view.controls_toggled.connect(self._toggle_controls)
+        self.view.full_screen_requested.connect(self._toggle_full_screen)
+        # With the controls hidden, a pin floats over the picture while the mouse is over it.
+        self._float_pin = self._tool(PIN, "Keep this window on top", self._set_on_top, True)
+        self._float_pin.setObjectName("float")
+        self._float_pin.setFixedSize(32, 32)
+        self._float_pin.setParent(self.view)
+        self._float_pin.hide()
+        self._float_timer = QTimer(self, singleShot=True, interval=2500)
+        self._float_timer.timeout.connect(self._fade_float)
+        self.view.installEventFilter(self)
+        self._words_found.connect(self._on_words)
+        self._selection_failed.connect(self._on_selection_failed)
+        self._saved.connect(self._toast)
+        self._paste_ready.connect(self._on_paste_ready)
+
+        self._sync_button.setChecked(settings.value("clipboard_from_phone", True, bool))
+        self._wifi_button.setChecked(settings.value("wireless", False, bool))
+        sound = settings.value("sound_on_pc", True, bool)
+        self._sound_button.setChecked(sound)
+        session.set_audio(sound)
+
+        on_top = settings.value("always_on_top", False, bool)
+        self._set_on_top(on_top)
+        try:
+            quality = Quality(settings.value("quality", Quality.AUTO.value))
+        except ValueError:
+            quality = Quality.AUTO
+        self._quality_buttons[quality].setChecked(True)
+        session.set_quality(quality)
+        self.resize(SETUP_SIZE)
+        self._tray = self._build_tray() if tray else None
+        self._update_switch_text()
+        self._setup.show_status(Status(Phase.SEARCHING))
+        self._update_tray()
+
+    # ---- building -----------------------------------------------------------------------------
+
+    def _tool(self, glyph: int, tip: str, action: Any, checkable: bool = False) -> QToolButton:
+        button = QToolButton()
+        button.setFixedSize(36, 36)
+        button.setIcon(glyph_icon(glyph))
+        button.setIconSize(QSize(16, 16))
+        button.setAutoRaise(True)  # the icon brightens under the pointer
+        button.setToolTip(tip)
+        button.setAccessibleName(tip)
+        button.setCheckable(checkable)
+        button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        button.clicked.connect(action)
+        return button
+
+    @staticmethod
+    def _divider() -> QFrame:
+        line = QFrame(objectName="divider")
+        line.setFixedSize(24, 9)  # a 1 px hairline with 4 px of room above and below
+        return line
+
+    def _build_rail(self) -> QWidget:
+        rail = QWidget(objectName="rail")
+        rail.setFixedWidth(52)
+        column = QVBoxLayout(rail)
+        column.setContentsMargins(8, 10, 8, 10)
+        column.setSpacing(4)
+        s = self._session
+        self._select_button = self._tool(0xE7E6, "Highlight text to copy (Alt+T, or Alt+drag)", self._toggle_selection, True)
+        self._sync_button = self._tool(
+            0xE8C8, "Copy on the phone, paste on this PC", self._on_sync_toggled, True
+        )
+        self._pin_button = self._tool(PIN, "Keep this window on top", self._set_on_top, True)
+        self._wifi_button = self._tool(
+            0xE701,
+            "Also connect over Wi-Fi when the cable is out.\nNeeds the cable once to set up. While on, Handstream "
+            "listens for the phone's announcements on your network.",
+            self._on_wireless_toggled,
+            True,
+        )
+        self._sound_button = self._tool(0xE7F3, "Play the phone's sound on this PC.\nThe phone sends full sound at any volume except zero, so you can turn it right down on the phone.", self._on_sound_toggled, True)
+        self._pixels_button = self._tool(0, "Actual pixels, one to one (Alt+1)", self._toggle_pixels, True)
+        self._pixels_button.setIcon(glyph_icon(letters="1:1"))  # what viewers call it; no glyph says it
+        self._pixels_button.setIconSize(QSize(24, 16))
+        self._mode_button = self._tool(0xEC15, "", self._switch_mode)
+        self._hide_button = self._tool(0xED1A, "Hide controls (Esc shows them again)", self._toggle_controls)
+        self._delay_button = self._tool(0xE916, "How far behind the phone AirPlay runs", self._show_delay_menu)
+        keys = [
+            self._tool(0xE80F, "Home (Alt+H, or middle click)", lambda: s.button(Button.HOME)),
+            self._tool(0xE7C4, "App switcher (Alt+A)", self._app_switcher),
+            self._tool(0xE72E, "Lock or wake (Alt+L)", lambda: s.button(Button.LOCK)),
+        ]
+        sides = [
+            self._tool(0xE995, "Volume up", lambda: s.button(Button.VOLUME_UP)),
+            self._tool(0xE993, "Volume down", lambda: s.button(Button.VOLUME_DOWN)),
+            self._tool(0xE7AD, "Rotate (Alt+R)", lambda: s.rotate(True)),
+        ]
+        paste = self._tool(0xE77F, "Paste this PC's clipboard on the phone (Ctrl+V)", self._paste)
+        # Buttons by what they need from the phone. Where it can never do it (AirPlay), they don't show.
+        self._needs = {Capability.TOUCH: [*keys, *sides, paste, self._sync_button, self._wifi_button]}
+        # At the top, what acts on the phone; at the bottom, how this window and Handstream behave.
+        top = [
+            keys,
+            sides,
+            [self._select_button, paste, self._tool(0xE722, "Save a screenshot (Alt+S)", self._save_screenshot)],
+        ]
+        bottom = [
+            [
+                self._pixels_button,
+                self._tool(0xE740, "Full screen (F11; Esc leaves it)", self._toggle_full_screen),
+                self._hide_button,
+                self._pin_button,
+            ],
+            [
+                self._sound_button,
+                self._sync_button,
+                self._wifi_button,
+                self._delay_button,
+                self._mode_button,
+                self._tool(0xE946, "About this phone and its stream (Alt+I)", self._show_details),
+                self._tool(SETTINGS_GLYPH, "Settings", self.show_settings),
+            ],
+        ]
+        self._rail_sections: list[list[tuple[Optional[QFrame], list[QToolButton]]]] = []
+        for groups in (top, bottom):
+            section = []
+            for i, group in enumerate(groups):
+                line = self._divider() if i else None
+                if line is not None:
+                    column.addWidget(line, 0, Qt.AlignmentFlag.AlignHCenter)
+                for button in group:
+                    column.addWidget(button)
+                section.append((line, group))
+            self._rail_sections.append(section)
+            if groups is top:
+                column.addStretch(1)
+        return rail
+
+    def _tidy_rail(self) -> None:
+        """A hairline only between two groups that both show something."""
+        for section in self._rail_sections:
+            above = False
+            for line, group in section:
+                showing = any(not button.isHidden() for button in group)
+                if line is not None:
+                    line.setVisible(above and showing)
+                above = above or showing
+
+    def _build_strip(self) -> QWidget:
+        strip = QWidget(objectName="strip")
+        strip.setFixedHeight(38)
+        row = QHBoxLayout(strip)
+        row.setContentsMargins(10, 0, 10, 0)
+        row.setSpacing(10)
+        self._pill = QLabel("", objectName="pill")
+        self._pill.setFixedHeight(22)
+        self._numbers = QLabel("", objectName="muted")
+        row.addWidget(self._pill)
+        row.addWidget(self._numbers)
+        row.addStretch(1)
+        self._quality_group = QButtonGroup(self)
+        self._quality_buttons: dict[Quality, QToolButton] = {}
+        for quality, label, tip in (
+            (Quality.AUTO, "Auto", "Live video while things move; pixel-exact wherever the screen is still"),
+            (Quality.SMOOTH, "Smooth", "Live video only"),
+            (Quality.EXACT, "Exact", "Lossless captures only: pixel-exact, at a low frame rate"),
+        ):
+            button = QToolButton(objectName="seg")
+            button.setText(label)
+            button.setToolTip(tip)
+            button.setCheckable(True)
+            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            button.clicked.connect(lambda _=False, q=quality: self._set_quality(q))
+            self._quality_group.addButton(button)
+            self._quality_buttons[quality] = button
+            row.addWidget(button)
+        return strip
+
+    def _set_controls_visible(self, streaming: bool) -> None:
+        shown = self._full_screen_controls if self.isFullScreen() else not self._controls_hidden
+        self._rail.setVisible(streaming and shown)
+        self._strip.setVisible(streaming and shown)
+
+    def _controls_keys(self) -> str:
+        return "Esc" if self.view.keys_to_phone else "H or Esc"
+
+    def _toggle_controls(self) -> None:
+        """Hide or show the rail and the strip. In a window, the picture keeps its size."""
+        if self._phase is not Phase.STREAMING:
+            return
+        if self.isFullScreen():
+            self._full_screen_controls = not self._full_screen_controls
+            self._set_controls_visible(True)
+        else:
+            picture = QRect(self.view.mapToGlobal(QPoint(0, 0)), self.view.size())
+            self._controls_hidden = not self._controls_hidden
+            self._settings.setValue("controls_hidden", self._controls_hidden)
+            self._set_controls_visible(True)
+            # The window gives up the controls' room and its frame, or takes them back.
+            place = QRect(picture.topLeft(), picture.size() + self._chrome())
+            if not self._apply_frame(place) and not self.isMaximized():
+                self.setGeometry(place)
+                self._keep_on_screen()
+        if not self._rail.isVisible():
+            self._toast(self._hidden_hint())
+        self.view.setFocus()
+
+    def _hidden_hint(self) -> str:
+        hint = f"Controls hidden: {self._controls_keys()} shows them"
+        if self.view.frameless:
+            hint += "; Ctrl+drag moves the window" if self.view.touch_to_phone else "; drag to move the window"
+        return hint
+
+    def _chrome(self) -> QSize:
+        """What the window shows besides the picture: the controls, when they are shown."""
+        if self._rail.isHidden():
+            return QSize(0, 0)
+        return QSize(self._rail.minimumWidth(), self._strip.minimumHeight())
+
+    def _keep_on_screen(self) -> None:
+        area, frame = self.screen().availableGeometry(), self.frameGeometry()
+        if area.contains(frame):
+            return
+        frame.moveRight(min(frame.right(), area.right()))
+        frame.moveBottom(min(frame.bottom(), area.bottom()))
+        frame.moveLeft(max(frame.left(), area.left()))
+        frame.moveTop(max(frame.top(), area.top()))
+        self.move(frame.topLeft())
+
+    def _apply_frame(self, place: Optional[QRect] = None) -> bool:
+        """No frame or title bar while the controls are hidden in a window: only the phone shows.
+
+        When the frame comes or goes, the inside of the window is put at `place` (by default, where
+        the picture and the controls are now). Returns whether the frame changed.
+        """
+        if self._closing:
+            return False
+        borderless = self._phase is Phase.STREAMING and self._controls_hidden and not self.isFullScreen()
+        self.view.frameless = borderless
+        if not borderless:
+            self._float_pin.hide()
+        if self.isFullScreen() or bool(self.windowFlags() & Qt.WindowType.FramelessWindowHint) == borderless:
+            return False
+        if place is None:
+            place = QRect(self.view.mapToGlobal(QPoint(0, 0)), self.view.size() + self._chrome())
+        maximized = self.isMaximized()
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint, borderless)  # this hides the window
+        if self._in_tray:  # it stays hidden, and opens as it is now
+            if not maximized:
+                self.setGeometry(place)
+            self.setWindowState(Qt.WindowState.WindowMaximized if maximized else Qt.WindowState.WindowNoState)
+        elif maximized:
+            self.showMaximized()
+        else:
+            # Placed while hidden: just after the frame changes, Qt still counts the old frame, and
+            # a window placed once it shows lands off by the frame's size.
+            self.setGeometry(place)
+            self.show()
+            self._keep_on_screen()
+        if not borderless:
+            self.view.unsetCursor()
+        return True
+
+    # ---- session ----------------------------------------------------------------------------------
+
+    def _on_status(self, status: Status) -> None:
+        if self._closing:
+            return
+        began = status.phase is Phase.STREAMING and self._phase is not Phase.STREAMING
+        ended = self._phase is Phase.STREAMING and status.phase is not Phase.STREAMING
+        # The phone stopped (AirPlay ended, or the cable came out), not this window restarting it.
+        gone = ended and not self._restarting and status.phase in (Phase.WAITING_FOR_AIRPLAY, Phase.SEARCHING, Phase.CLOSED)
+        if status.phase in (Phase.WAITING_FOR_AIRPLAY, Phase.SEARCHING, Phase.STREAMING):
+            self._restarting = False
+        if began:
+            self._end_timer.stop()
+            self._keep_setup_size()
+            if self._intro is not None:
+                self._intro.skip()  # the phone comes first: the intro fades at once
+            if self._in_tray:
+                self._reveal()  # the phone started mirroring: here it is
+        if gone and self._can_hide() and tray_when_ended(self._settings) and self.isVisible():
+            if status.phase is Phase.WAITING_FOR_AIRPLAY:
+                self._to_tray()  # AirPlay's end is already sure: away before the window changes size
+            else:
+                self._end_timer.start()
+        self._phase = status.phase
+        streaming = status.phase is Phase.STREAMING
+        if not streaming:
+            self._setup.show_status(status)
+            if self.view.selecting:
+                self.view.cancel_selection()
+        self._pages.setCurrentWidget(self.view if streaming else self._setup)
+        self._set_controls_visible(streaming)
+        if ended:
+            self._back_to_setup_size()
+        self._apply_frame()
+        if streaming:
+            self.view.setFocus()
+        if began and not self._rail.isVisible():
+            self._toast(self._hidden_hint())
+        self._update_tray()
+
+    def _apply_capabilities(self, capabilities: Capability) -> None:
+        for needed, buttons in self._needs.items():
+            for button in buttons:
+                button.setEnabled(bool(capabilities & needed))
+                button.setVisible(bool(capabilities & needed))
+        self.view.keys_to_phone = bool(capabilities & Capability.KEYBOARD)
+        self.view.touch_to_phone = bool(capabilities & Capability.TOUCH)
+        tip = f"Hide controls ({self._controls_keys()} shows them again)"
+        self._hide_button.setToolTip(tip)
+        self._hide_button.setAccessibleName(tip)
+        exact = bool(capabilities & Capability.LOSSLESS)
+        self._quality_buttons[Quality.EXACT].setEnabled(exact)
+        # Without exact captures there is only live video: nothing to choose, nothing to report.
+        for button in self._quality_buttons.values():
+            button.setVisible(exact)
+        self._pill.setVisible(exact)
+        self._tidy_rail()
+        if not exact and self._session.quality is Quality.EXACT:
+            self._quality_buttons[Quality.AUTO].setChecked(True)
+
+    # ---- connection mode ----
+
+    @property
+    def mode(self) -> str:
+        from .modes import CABLE
+
+        return str(self._settings.value("mode", CABLE))
+
+    def _switch_mode(self) -> None:
+        from .modes import AIRPLAY_MODE, CABLE
+
+        if self._modes is None:
+            return
+        new = CABLE if self.mode == AIRPLAY_MODE else AIRPLAY_MODE
+        self._settings.setValue("mode", new)
+        self._update_switch_text()
+        self._setup.show_status(Status(Phase.CONNECTING, "Switching"))
+        self._restart(new)
+
+    def _update_switch_text(self) -> None:
+        from .modes import AIRPLAY_MODE
+
+        if self._modes is None:
+            text = ""
+        elif self.mode == AIRPLAY_MODE:
+            text = "Use the cable instead (full control; needs Developer Mode)"
+        else:
+            text = "Use AirPlay instead (no Developer Mode; view and sound only)"
+        self._setup.set_switch_text(text)
+        self._mode_button.setToolTip(text)
+        self._mode_button.setAccessibleName(text)
+        self._mode_button.setIcon(glyph_icon(0xE88E if self.mode == AIRPLAY_MODE else 0xEC15))  # cable, or casting
+        self._mode_button.setVisible(bool(text))
+        self._delay_button.setVisible(self._modes is not None and self.mode == AIRPLAY_MODE)
+        self._tidy_rail()
+        self._update_tray()
+
+    def _restart(self, mode: Optional[str] = None) -> None:
+        """Connect again, in this mode (or as before). Its stream ending is no news: the window stays."""
+        self._restarting = True
+        if self._modes is not None:
+            self._session.switch(*self._modes(mode or self.mode))
+        else:
+            self._session.restart()
+
+    @property
+    def _airplay(self) -> bool:
+        from .modes import AIRPLAY_MODE
+
+        return self._modes is not None and not self._demo and self.mode == AIRPLAY_MODE
+
+    def new_password(self) -> str:
+        """A new AirPlay password for this PC. AirPlay starts again with it: phones ask for it."""
+        from .modes import AIRPLAY_MODE, new_airplay_password
+
+        password = new_airplay_password(self._settings)
+        if self._modes is not None and self.mode == AIRPLAY_MODE:
+            self._setup.show_status(Status(Phase.CONNECTING, "Changing the password"))
+            self._restart(AIRPLAY_MODE)
+        self._update_tray()
+        if self._tray is not None and not self.isVisible():
+            self._tray.showMessage(
+                "New AirPlay password", f"{password}. Phones that knew the old one ask for this one.", app_icon()
+            )
+        return password
+
+    def _show_delay_menu(self) -> None:
+        from .modes import DELAY_CHOICES, airplay_delay
+
+        menu = QMenu(self)
+        group = QActionGroup(menu)
+        current = airplay_delay(self._settings)
+        for delay, label, tip in DELAY_CHOICES:
+            action = QAction(label, menu, checkable=True, checked=delay == current)
+            action.setToolTip(tip)
+            action.triggered.connect(lambda _=False, d=delay: self._set_delay(d))
+            group.addAction(action)
+            menu.addAction(action)
+        menu.setToolTipsVisible(True)
+        menu.exec(self._delay_button.mapToGlobal(QPoint(-menu.sizeHint().width(), 0)))
+
+    def _set_delay(self, delay_ms: int) -> None:
+        """Run AirPlay this far behind the phone. UxPlay starts again, so the phone reconnects."""
+        from .modes import AIRPLAY_MODE, airplay_delay
+
+        if self._modes is None or delay_ms == airplay_delay(self._settings):
+            return
+        self._settings.setValue("airplay_delay_ms", delay_ms)
+        self._setup.show_status(Status(Phase.CONNECTING, "Changing the delay"))
+        self._restart(AIRPLAY_MODE)
+
+    def _on_connected(self, info: PhoneInfo) -> None:
+        self._apply_capabilities(info.capabilities)
+        link = " · Wi-Fi" if info.over_wifi else ""
+        self.setWindowTitle(f"{info.name} — {info.model_name} (iOS {info.os_version}){link}")
+        if info.screen_size:  # the window takes the phone's shape now, before the first frame
+            width, height = info.screen_size
+            self._fit_to((height, width) if self._session.rotation in (90, 270) else (width, height))
+
+    def _show_details(self) -> None:
+        text = phone_details(self._session.phone_info, self._session.stream_info, self.screen().refreshRate())
+        box = QMessageBox(QMessageBox.Icon.NoIcon, "About this phone", text, QMessageBox.StandardButton.Ok, self)
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        box.exec()
+        self.view.setFocus()
+
+    def _on_setup_action(self) -> None:
+        if self._phase is Phase.NEEDS_DEVELOPER_MODE:
+            self._session.reveal_developer_mode()
+        elif self._phase is Phase.NEEDS_DEVELOPER_IMAGE:
+            self._session.allow_developer_image()
+
+    def _on_stats(self, stats: Stats) -> None:
+        if self._phase is not Phase.STREAMING:
+            return
+        share = stats.exact_share
+        if share >= 0.999:
+            text, color, background = "Exact", "#7ee2a8", "#12301f"
+        elif share > 0.5:
+            text, color, background = f"{int(share * 100)}% exact", "#a9d7f5", "#132a3d"
+        else:
+            text, color, background = "Live", "#e8c987", "#33291a"
+        self._pill.setText(text)
+        self._pill.setStyleSheet(f"color: {color}; background: {background};")
+        self._pill.setToolTip("How much of the picture is pixel-exact at this moment; the rest is live video.")
+        parts = []
+        if stats.video_fps >= 1:
+            parts.append(f"{stats.video_fps:.0f} fps")
+        if stats.video_mbps >= 0.05:
+            parts.append(f"{stats.video_mbps:.1f} Mbps")
+        if self._session.quality is Quality.EXACT and stats.exact_fps:
+            parts.append(f"{stats.exact_fps:.1f} exact/s")
+        if stats.lost_packets:
+            parts.append(f"{stats.lost_packets} lost")
+        self._numbers.setText("  ·  ".join(parts))
+
+    def _on_rotation(self, _degrees: int) -> None:
+        self._sized_for = None
+        self.view.update()
+        QTimer.singleShot(60, self._fit_once)
+
+    def _fit_once(self) -> None:
+        """Give the window the phone's shape when its shape is first known, or changes."""
+        if self._phase is not Phase.STREAMING:
+            return  # the setup page keeps its own size
+        size = self.view.upright_size()
+        if size is not None:
+            self._fit_to(size)
+
+    def _fit_to(self, size: tuple[int, int]) -> None:
+        if self._phase is not Phase.STREAMING:
+            self._keep_setup_size()  # before the window leaves it
+        if self.isFullScreen() or self.isMaximized():
+            return
+        shape = (round(size[0] / 40), round(size[1] / 40))
+        if shape == self._sized_for:
+            return
+        self._sized_for = shape
+        area = self.screen().availableGeometry()
+        hidden = self._controls_hidden
+        chrome = QSize(0, 0) if hidden else QSize(self._rail.minimumWidth(), self._strip.minimumHeight())
+        frame_h = 0 if hidden else self.frameGeometry().height() - self.height()
+        room_w, room_h = area.width() * 0.9 - chrome.width(), area.height() * 0.94 - chrome.height() - frame_h
+        scale = min(room_w / size[0], room_h / size[1], 1.0)
+        width = round(size[0] * scale)
+        self.resize(width + chrome.width(), round(width * size[1] / size[0]) + chrome.height())
+        frame = self.frameGeometry()
+        if not area.contains(frame):
+            frame.moveCenter(area.center())
+            self.move(frame.topLeft())
+
+    def _keep_setup_size(self) -> None:
+        """Remember the window as it is for the setup page, before it takes the phone's shape."""
+        if self._setup_kept:
+            return
+        self._setup_kept = True
+        if self.isFullScreen():
+            return  # keep the last one
+        self._setup_maximized = self.isMaximized()
+        if not self._setup_maximized:
+            self._setup_size = self.size()
+
+    def _back_to_setup_size(self) -> None:
+        """Mirroring ended: the window comes back as it was for the setup page, with its title bar.
+
+        Out of full screen and out of maximized (Windows maximizes a window dragged to the top of
+        the screen), at its old size, around where it is now.
+        """
+        if self._closing:
+            return
+        self._sized_for = None  # the next stream gives the window the phone's shape again
+        self._setup_kept = False
+        self._full_screen_controls = False
+        self.centralWidget().setStyleSheet("")
+        place = QRect(QPoint(0, 0), self._setup_size)
+        place.moveCenter(self.frameGeometry().center())
+        framed = not self.windowFlags() & Qt.WindowType.FramelessWindowHint
+        if framed and not self.isFullScreen():
+            if self._setup_maximized:
+                self._show_as(maximized=True)
+                return
+            if self.isMaximized():
+                self._show_as(maximized=False)
+            self.setGeometry(place)
+        else:
+            # Changed while hidden: just after the frame or full screen goes, Qt still counts the
+            # old frame, and a window placed once it shows lands off by the frame's size.
+            self.hide()
+            self.setWindowState(Qt.WindowState.WindowNoState)
+            self.setWindowFlag(Qt.WindowType.FramelessWindowHint, False)
+            self.setGeometry(place)
+            if self._setup_maximized:
+                self._show_as(maximized=True)
+                return
+            self._show_as(maximized=False)
+        self._keep_on_screen()
+
+    def _show_as(self, maximized: bool) -> None:
+        """Show the window, maximized or not; in the notification area, only set how it will open."""
+        if self._in_tray:
+            self.setWindowState(Qt.WindowState.WindowMaximized if maximized else Qt.WindowState.WindowNoState)
+        elif maximized:
+            self.showMaximized()
+        elif self.isMaximized():
+            self.showNormal()
+        else:
+            self.show()
+
+    # ---- clipboard ----------------------------------------------------------------------------------
+
+    def _on_wireless_toggled(self, on: bool) -> None:
+        self._settings.setValue("wireless", on)
+        self._session.set_wireless(on)
+        self._toast(
+            "Wi-Fi on: setting it up over the cable. After that you can unplug."
+            if on
+            else "Wi-Fi off: Handstream uses the cable only"
+        )
+
+    def _on_sound_toggled(self, on: bool) -> None:
+        self._settings.setValue("sound_on_pc", on)
+        self._session.set_audio(on)
+        self._toast(
+            "Playing the phone's sound here. Turn the phone down to its lowest step to hear it only here."
+            if on
+            else "Sound stays on the phone"
+        )
+
+    def _on_sync_toggled(self, on: bool) -> None:
+        self._settings.setValue("clipboard_from_phone", on)
+        self._toast("Copying on the phone now copies on this PC" if on else "Phone clipboard is no longer shared")
+
+    def _on_phone_clipboard(self, content: ClipboardContent) -> None:
+        if not self._sync_button.isChecked():
+            return
+        clipboard = self._clipboard
+        if content.image is not None:
+            image = QImage.fromData(content.image)
+            if image.isNull():
+                self._toast("The phone copied a picture in a format Windows cannot read")
+                return
+            mime = QMimeData()
+            mime.setImageData(image)
+            if content.text:
+                mime.setText(content.text)
+            clipboard.setMimeData(mime)
+            self._toast("Copied a picture from the phone")
+        elif content.text:
+            clipboard.setText(content.text)
+            self._toast("Copied from the phone")
+
+    def _paste(self) -> None:
+        """The PC's clipboard goes to the phone only here, when asked; never in the background."""
+        mime = self._clipboard.mimeData()
+        content = ClipboardContent()
+        if mime is not None and mime.hasImage() and not mime.hasText():
+            image = self._clipboard.image()
+            buffer = QBuffer()
+            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+            if image.save(buffer, "PNG"):
+                content = ClipboardContent(image=bytes(buffer.data()))
+        elif mime is not None and mime.hasText():
+            content = ClipboardContent(text=mime.text())
+        if not content:
+            self._toast("There is no text or picture on this PC's clipboard")
+            return
+        future = self._session.set_clipboard(content)
+        future.add_done_callback(lambda f: self._paste_ready.emit(not f.cancelled() and f.exception() is None))
+
+    def _on_paste_ready(self, ok: bool) -> None:
+        if ok:  # the phone takes a moment to make the new contents available
+            QTimer.singleShot(180, lambda: self.view.press_command(keymap.KEY_V))
+
+    # ---- highlighting text ------------------------------------------------------------------------------
+
+    def _toggle_selection(self, *_: Any) -> None:
+        if self.view.selecting:
+            self.view.cancel_selection()
+            self._select_button.setChecked(False)
+        else:
+            self._start_selection()
+
+    def _start_selection(self) -> None:
+        self._select_button.setChecked(True)
+        self._toast("Reading the screen…")
+        rotation = self._session.rotation
+        future = self._session.take_exact()
+
+        def read(done: Future[Exact]) -> None:
+            try:
+                exact = done.result()
+                upright = exact.image.transformed(QTransform().rotate(rotation)) if rotation else exact.image
+                bgra = upright.convertToFormat(QImage.Format.Format_RGB32)
+                pixels = np.frombuffer(bgra.constBits(), np.uint8).reshape(bgra.height(), bgra.bytesPerLine())
+                pixels = pixels[:, : bgra.width() * 4].reshape(bgra.height(), bgra.width(), 4).copy()
+                words = ocr.recognize(pixels)
+                self._words_found.emit(exact, words, (bgra.width(), bgra.height()))
+            except ocr.OcrUnavailable as exc:
+                self._selection_failed.emit(str(exc))
+            except Exception:
+                logger.exception("reading the screen failed")
+                self._selection_failed.emit("The phone's screen could not be read just now")
+
+        future.add_done_callback(lambda done: self._worker.submit(read, done))
+
+    def _on_words(self, exact: Exact, words: list[ocr.Word], size: tuple[int, int]) -> None:
+        if self._phase is not Phase.STREAMING or not self._select_button.isChecked():
+            return
+        if not words:
+            self._on_selection_failed("No text found on this screen")
+            return
+        self.view.begin_selection(exact, words, size)
+        self._toast("Drag across text to copy it. Esc to leave.")
+
+    def _on_selection_failed(self, message: str) -> None:
+        self.view.cancel_selection()
+        self._select_button.setChecked(False)
+        self._toast(message)
+
+    def _on_text_selected(self, text: str) -> None:
+        self._clipboard.setText(text)
+        count = len(text.split())
+        self._toast(f"Copied {count} word{'s' if count != 1 else ''}")
+
+    # ---- other commands -----------------------------------------------------------------------------------
+
+    def _app_switcher(self) -> None:
+        self._session.button(Button.HOME)
+        self._session.button(Button.HOME)
+
+    def _set_quality(self, quality: Quality) -> None:
+        self._settings.setValue("quality", quality.value)
+        self._session.set_quality(quality)
+        self.view.setFocus()
+
+    def _toggle_pixels(self, *_: Any) -> None:
+        self.view.actual_pixels = not self.view.actual_pixels
+        self._pixels_button.setChecked(self.view.actual_pixels)
+        self.view.update()
+
+    def _set_on_top(self, on: bool) -> None:
+        self._settings.setValue("always_on_top", on)
+        for pin in (self._pin_button, self._float_pin):
+            pin.setChecked(on)
+            pin.setIcon(glyph_icon(PINNED if on else PIN))
+        if bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint) == on:
+            return
+        visible, geometry = self.isVisible(), self.geometry()
+        normal = not (self.isMaximized() or self.isFullScreen())
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)  # hides the window
+        if visible:
+            self.show()
+            if normal:
+                self.setGeometry(geometry)  # exactly where it was
+        self.view.setFocus()
+
+    # ---- the floating pin ----
+
+    def eventFilter(self, watched, event) -> bool:  # type: ignore[override]
+        if watched is self.view:
+            kind = event.type()
+            if kind in (QEvent.Type.Enter, QEvent.Type.MouseMove, QEvent.Type.HoverMove):
+                self._show_float()
+            elif kind == QEvent.Type.Leave:
+                QTimer.singleShot(0, self._fade_float)  # unless the mouse went onto the pin
+            elif kind == QEvent.Type.Resize:
+                self._place_float()
+        return super().eventFilter(watched, event)
+
+    def _place_float(self) -> None:
+        self._float_pin.move(self.view.width() - self._float_pin.width() - 10, 10)
+
+    def _show_float(self) -> None:
+        if not self.view.frameless:
+            self._float_pin.hide()
+            return
+        self._place_float()
+        self._float_pin.show()
+        self._float_pin.raise_()
+        self._float_timer.start()
+
+    def _fade_float(self) -> None:
+        """Hide the pin once the mouse has left the picture or stood still, unless it is on the pin."""
+        if self._float_pin.isVisible() and self._float_pin.rect().contains(self._float_pin.mapFromGlobal(QCursor.pos())):
+            self._float_timer.start()
+            return
+        self._float_pin.hide()
+
+    def _toggle_full_screen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self._full_screen_controls = False
+            self.showFullScreen()
+        self._set_controls_visible(self._phase is Phase.STREAMING)
+        self._apply_frame()
+        self.centralWidget().setStyleSheet("background: #000000;" if self.isFullScreen() else "")
+        self.view.update()
+        self.view.setFocus()
+
+    def _leave_full_screen(self) -> None:
+        if self.isFullScreen():
+            self._toggle_full_screen()
+
+    def nativeEvent(self, event_type, message):  # type: ignore[override]
+        """While an edge is dragged, keep the picture the phone's exact shape: no bars around it."""
+        if sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG":
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+            size = self.view.upright_size()
+            if (
+                msg.message == WM_SIZING
+                and size is not None
+                and self._phase is Phase.STREAMING
+                and not self.isFullScreen()
+                and not self.isMaximized()
+            ):
+                rect = ctypes.wintypes.RECT.from_address(msg.lParam)
+                now = ctypes.wintypes.RECT()
+                ctypes.windll.user32.GetWindowRect(ctypes.wintypes.HWND(msg.hWnd), ctypes.byref(now))
+                ratio = self.devicePixelRatioF()
+                extra = (
+                    now.right - now.left - round(self.view.width() * ratio),
+                    now.bottom - now.top - round(self.view.height() * ratio),
+                )
+                got = keep_aspect((rect.left, rect.top, rect.right, rect.bottom), msg.wParam, extra, size[0] / size[1])
+                rect.left, rect.top, rect.right, rect.bottom = got
+                return True, 1
+        return super().nativeEvent(event_type, message)
+
+    def keyPressEvent(self, event) -> None:  # type: ignore[override]
+        if event.key() == Qt.Key.Key_F11 or (event.key() == Qt.Key.Key_Escape and self.isFullScreen()):
+            self._toggle_full_screen()
+        elif not event.isAutoRepeat() and is_controls_key(event.key(), event.modifiers(), self.view.keys_to_phone):
+            self._toggle_controls()
+        else:
+            super().keyPressEvent(event)
+
+    def _on_shortcut(self, key: int) -> None:
+        s = self._session
+        actions = {
+            Qt.Key.Key_H: lambda: s.button(Button.HOME),
+            Qt.Key.Key_A: self._app_switcher,
+            Qt.Key.Key_L: lambda: s.button(Button.LOCK),
+            Qt.Key.Key_R: lambda: s.rotate(True),
+            Qt.Key.Key_S: self._save_screenshot,
+            Qt.Key.Key_T: self._toggle_selection,
+            Qt.Key.Key_1: self._toggle_pixels,
+            Qt.Key.Key_I: self._show_details,
+            Qt.Key.Key_F4: self.close,
+            Qt.Key.Key_Return: self._toggle_full_screen,
+            Qt.Key.Key_F11: self._toggle_full_screen,
+            Qt.Key.Key_Escape: self._leave_full_screen,
+        }
+        action = actions.get(Qt.Key(key))
+        if action is not None:
+            action()
+
+    def _save_screenshot(self) -> None:
+        pictures = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
+        folder = Path(pictures) / "Handstream"
+        path = folder / f"iPhone {datetime.now():%Y-%m-%d %H.%M.%S}.png"
+
+        def save(done: Future[Exact]) -> None:
+            try:
+                exact = done.result()
+                folder.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(exact.png)  # the phone's own file, not a re-encode
+                self._saved.emit(f"Saved to Pictures\\Handstream: {path.name}")
+            except Exception:
+                logger.exception("screenshot failed")
+                self._saved.emit("The screenshot could not be taken")
+
+        self._session.take_exact().add_done_callback(save)
+
+    def _toast(self, message: str) -> None:
+        self.view.toast(message)
+
+    # ---- the notification area ----------------------------------------------------------------------
+
+    def _build_tray(self) -> QSystemTrayIcon:
+        tray = QSystemTrayIcon(app_icon(), self)
+        menu = QMenu(self)
+        opener = menu.addAction(f"Open {APP_NAME}", self.show_from_tray)
+        menu.setDefaultAction(opener)  # in bold: what a click on the icon does
+        menu.addSeparator()
+        self._tray_state = menu.addAction("")
+        self._tray_state.setEnabled(False)
+        self._tray_password = menu.addAction("")
+        self._tray_password.setEnabled(False)
+        self._tray_new_password = menu.addAction("New AirPlay password", self.new_password)
+        menu.addSeparator()
+        menu.addAction("Settings…", self.show_settings)
+        menu.addSeparator()
+        menu.addAction(f"Quit {APP_NAME}", self.quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.messageClicked.connect(self.show_from_tray)
+        tray.show()
+        return tray
+
+    def _can_hide(self) -> bool:
+        return self._tray is not None and QSystemTrayIcon.isSystemTrayAvailable()
+
+    def _update_tray(self) -> None:
+        if getattr(self, "_tray", None) is None:
+            return
+        from .modes import airplay_password
+
+        if self._paused:
+            state = "Cable connection paused until the window opens"
+        elif self._phase is Phase.STREAMING:
+            state = "Mirroring"
+        elif self._phase is Phase.WAITING_FOR_AIRPLAY:
+            state = "Ready for AirPlay"
+        else:
+            state = PAGES.get(self._phase, ("",))[0] or "Starting"
+        airplay = self._airplay
+        password = airplay_password(self._settings) if airplay else ""
+        self._tray_state.setText(state)
+        self._tray_password.setText(f"AirPlay password: {password}")
+        self._tray_password.setVisible(airplay)
+        self._tray_new_password.setVisible(airplay)
+        self._tray.setToolTip(f"{APP_NAME}\n{state}" + (f"\nAirPlay password: {password}" if airplay else ""))
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.show_from_tray()
+
+    def _to_tray(self) -> None:
+        """Hide in the notification area, ready for the phone."""
+        self._end_timer.stop()
+        if self._intro is not None:
+            self._intro.finish()
+        self._in_tray = True
+        self.hide()
+        if self._tray is not None and not self._settings.value(TRAY_HINT_SHOWN, False, bool):
+            self._settings.setValue(TRAY_HINT_SHOWN, True)
+            self._tray.showMessage(
+                f"{APP_NAME} is still running",
+                "It opens when the phone starts mirroring. To quit, or to change this, right-click its icon here.",
+                app_icon(),
+            )
+        self._update_tray()
+
+    def _ended_for_good(self) -> None:
+        if self._phase in (Phase.SEARCHING, Phase.CLOSED) and self.isVisible() and not self._closing:
+            self._to_tray()
+
+    def start_in_tray(self) -> bool:
+        """Start hidden (at sign-in). False when there is no notification area to start in."""
+        if not self._can_hide():
+            return False
+        self._in_tray = True
+        self._update_tray()
+        return True
+
+    def show_from_tray(self) -> None:
+        if self._closing:
+            return
+        self._in_tray = False
+        if self._paused:
+            self._paused = False
+            self._restart()
+        self._reveal()
+
+    def _reveal(self) -> None:
+        """Show the window in front. Windows lets a program in the background show a window but not take
+        the keyboard: a moment on top brings it to the front without taking it."""
+        self._in_tray = False
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if sys.platform == "win32" and not self._settings.value("always_on_top", False, bool):
+            hwnd = ctypes.wintypes.HWND(int(self.winId()))
+            flags = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            ctypes.windll.user32.SetWindowPos(hwnd, ctypes.wintypes.HWND(-1), 0, 0, 0, 0, flags)  # HWND_TOPMOST
+            ctypes.windll.user32.SetWindowPos(hwnd, ctypes.wintypes.HWND(-2), 0, 0, 0, 0, flags)  # HWND_NOTOPMOST
+        self._update_tray()
+
+    def _close_to_tray(self) -> None:
+        streaming = self._phase is Phase.STREAMING
+        self._to_tray()
+        if not streaming:
+            return
+        # Nobody is watching, so nothing should run: the phone stops sending.
+        if self._airplay:
+            self._restart()  # the phone's mirroring ends; the next one opens the window again
+        else:
+            self._session.stop()  # over the cable, until the window opens again
+            self._paused = True
+        self._update_tray()
+
+    # ---- settings ----------------------------------------------------------------------------------
+
+    def show_settings(self) -> None:
+        from .modes import airplay_password
+
+        if self._settings_dialog is None:
+            self._settings_dialog = SettingsDialog(
+                self._settings, lambda: airplay_password(self._settings), self.new_password, self.play_intro_now, self
+            )
+        else:
+            self._settings_dialog.refresh()
+        self._settings_dialog.show()
+        self._settings_dialog.raise_()
+        self._settings_dialog.activateWindow()
+
+    # ---- the intro ----------------------------------------------------------------------------------
+
+    def play_intro(self) -> None:
+        """The icon comes together and the name appears, over the window; a click or a key ends it."""
+        from .intro import Intro, animations_on
+
+        if not animations_on() or self._phase is Phase.STREAMING or not self.isVisible():
+            return
+        if self._intro is not None:
+            self._intro.finish()
+        self._intro = Intro(self.centralWidget())
+        self._intro.done.connect(self._intro_done)
+        self._intro.play()
+
+    def play_intro_now(self) -> None:
+        if not self.isVisible():
+            self.show_from_tray()
+        self.play_intro()
+
+    def _intro_done(self) -> None:
+        self._intro = None
+
+    # ---- closing ----------------------------------------------------------------------------------
+
+    def quit(self) -> None:
+        self._quitting = True
+        if self.isVisible():
+            self.close()
+        else:
+            self._shut_down()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._quitting and not self._closing and self._can_hide() and close_to_tray(self._settings):
+            event.ignore()
+            self._close_to_tray()
+            return
+        self._shut_down()
+        event.accept()
+
+    def _shut_down(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._end_timer.stop()
+        self.hide()
+        if self._settings_dialog is not None:
+            self._settings_dialog.close()
+        if self._tray is not None:
+            self._tray.hide()
+        self._session.stop()
+        self._worker.shutdown(wait=False, cancel_futures=True)
+        self.view.cleanup()
+        self.closed.emit()
+
+
+ICON_FILE = Path(__file__).resolve().parent.parent / "icon.ico"
+
+
+def app_icon() -> QIcon:
+    """The Waves icon (tools/draw_intro.py), at every size Windows asks for."""
+    return QIcon(str(ICON_FILE))
+
+
+__all__ = ["MainWindow", "app_icon"]

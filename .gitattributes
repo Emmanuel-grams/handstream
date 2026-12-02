@@ -1,0 +1,2 @@
+# the patch must keep the line endings of the source it applies to
+*.patch text eol=lf

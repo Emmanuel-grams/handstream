@@ -1,0 +1,238 @@
+r"""Takes the README's pictures with the simulated iPhone, in settings of their own (never the user's):
+
+    docs/mirror.png       the phone in its window, with the controls
+    docs/phone-only.png   controls hidden: only the phone
+    docs/text.png         words on the phone's screen highlighted to copy
+    docs/airplay.png      waiting for AirPlay, with the password
+    docs/cable.png        the first step over the cable
+    docs/settings.png     the settings
+    docs/tray.png         the menu in the notification area
+    docs/intro.png        the intro
+    docs/overview.png     three of them side by side, for the top of the README
+    assets/handstream*.png|svg|ico   the icon, from brand/icons/02-waves
+
+Windows come up on the screen for a moment while it runs. From the project folder:
+    .venv\Scripts\python.exe tools\screenshots.py
+"""
+import os
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from PySide6.QtCore import QPoint, QRect, QSettings, QSize, Qt  # noqa: E402
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QSurfaceFormat  # noqa: E402
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon  # noqa: E402
+
+from handstream.ui.video_view import default_surface_format  # noqa: E402
+
+QSurfaceFormat.setDefaultFormat(default_surface_format())
+APP = QApplication(sys.argv[:1])
+APP.styleHints().setColorScheme(Qt.ColorScheme.Dark)
+
+from handstream.backends import simulated  # noqa: E402
+from handstream.backends.base import Phase, Status  # noqa: E402
+from handstream.core import passwords  # noqa: E402
+from handstream.core.session import Session  # noqa: E402
+from handstream.ui import intro as intro_module  # noqa: E402
+from handstream.ui.main_window import MainWindow  # noqa: E402
+
+DOCS, ASSETS = ROOT / "docs", ROOT / "assets"
+SAMPLE_PASSWORD = "472915"  # made up for the pictures
+BACKDROP = QColor("#151517")  # the family's frame colour, around pictures put together
+
+
+class Clipboard:
+    """Keeps the pictures' copying away from the real clipboard."""
+
+    def __init__(self):
+        self._text = ""
+
+    def setText(self, text):
+        self._text = text
+
+    def text(self):
+        return self._text
+
+    def setMimeData(self, mime):
+        pass
+
+    def mimeData(self):
+        from PySide6.QtCore import QMimeData
+
+        return QMimeData()
+
+
+def pump(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        APP.processEvents()
+        time.sleep(0.005)
+
+
+def until(condition, timeout=15.0):
+    end = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > end:
+            raise SystemExit(f"timed out waiting for {condition}")
+        APP.processEvents()
+        time.sleep(0.005)
+
+
+def settings(folder, **values):
+    s = QSettings(os.path.join(folder, f"{len(os.listdir(folder))}.ini"), QSettings.Format.IniFormat)
+    s.setValue(passwords.LEGACY, SAMPLE_PASSWORD)  # becomes this PC's password in these settings
+    for key, value in values.items():
+        s.setValue(key, value)
+    return s
+
+
+def save(image, name):
+    DOCS.mkdir(exist_ok=True)
+    image.save(str(DOCS / f"{name}.png"))
+    print(f"docs/{name}.png  {image.width()} x {image.height()}")
+    return image
+
+
+def grab(widget):
+    image = widget.grab().toImage()
+    image.setDevicePixelRatio(1.0)
+    return image
+
+
+def streaming_window(folder, **values):
+    session = Session(lambda events: simulated.SimulatedPhone(events=events))
+    window = MainWindow(session, settings(folder, **values), Clipboard())
+    window.show()
+    session.start()
+    until(lambda: window._phase is Phase.STREAMING)
+    until(lambda: session.tracker.view().fully_exact and session.picture()[1] is not None)
+    pump(0.6)
+    return window
+
+
+def setup_window(folder, phase, detail="", mode="cable"):
+    with mock.patch.object(QSystemTrayIcon, "show", lambda tray: None):  # nothing in the real notification area
+        window = MainWindow(
+            Session(lambda events: simulated.SimulatedPhone(events=events)),
+            settings(folder, mode=mode),
+            Clipboard(),
+            modes=lambda m: (None, None),  # only for the words that offer the other mode; never called
+            tray=True,
+        )
+    window.show()
+    window._on_status(Status(phase, detail))
+    pump(0.3)
+    return window
+
+
+def rounded(image, radius=10):
+    out = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    path = QPainterPath()
+    path.addRoundedRect(0, 0, image.width(), image.height(), radius, radius)
+    p.setClipPath(path)
+    p.drawImage(0, 0, image)
+    p.end()
+    return out
+
+
+def side_by_side(images, height=760, gap=32, margin=40):
+    scaled = [i.scaledToHeight(height, Qt.TransformationMode.SmoothTransformation) for i in images]
+    width = sum(i.width() for i in scaled) + gap * (len(scaled) - 1) + 2 * margin
+    out = QImage(width, height + 2 * margin, QImage.Format.Format_ARGB32_Premultiplied)
+    out.fill(BACKDROP)
+    p = QPainter(out)
+    x = margin
+    for image in scaled:
+        p.drawImage(x, margin, rounded(image))
+        x += image.width() + gap
+    p.end()
+    return out
+
+
+def main():
+    with tempfile.TemporaryDirectory() as folder:
+        # the phone, with the controls; then on its own
+        window = streaming_window(folder)
+        mirror = save(grab(window), "mirror")
+        window._toggle_controls()
+        pump(0.8)
+        window.view._toast = ""  # the hint about the hidden controls, for this picture only
+        window.view.update()
+        pump(0.2)
+        save(grab(window), "phone-only")
+        window._toggle_controls()
+        pump(0.5)
+
+        # words highlighted to copy: the order number and the address
+        window._start_selection()
+        until(lambda: window.view._selection is not None, timeout=30)
+        selection = window.view._selection
+        texts = [w.text for w in selection.words]
+        first, last = texts.index("Order"), texts.index("pm")
+        selection.chosen = selection.words[first : last + 1]
+        window.view.update()
+        pump(0.3)
+        # The window's picture leaves out what the view draws over the phone; its own picture has it.
+        shot = grab(window)
+        painter = QPainter(shot)
+        painter.drawImage(window.view.mapTo(window, QPoint(0, 0)), window.view.grabFramebuffer())
+        painter.end()
+        save(shot, "text")
+        window.view.cancel_selection()
+        window.quit()
+        pump(0.2)
+
+        # the setup pages
+        airplay = setup_window(folder, Phase.WAITING_FOR_AIRPLAY, f"Password: {SAMPLE_PASSWORD}", mode="airplay")
+        airplay_shot = save(grab(airplay), "airplay")
+
+        # the intro, as it is about a second and a half in
+        with_intro = intro_module.Intro(airplay.centralWidget())
+        with_intro.show()
+        with_intro._t = 1.45
+        with_intro.update()
+        pump(0.2)
+        save(grab(with_intro), "intro")
+        with_intro.finish()
+
+        # the settings
+        airplay.show_settings()
+        pump(0.4)
+        settings_shot = save(grab(airplay._settings_dialog), "settings")
+        airplay._settings_dialog.close()
+
+        # the menu in the notification area, as it is with AirPlay waiting
+        airplay._update_tray()
+        tray_menu = airplay._tray.contextMenu()
+        tray_menu.adjustSize()
+        save(grab(tray_menu), "tray")
+        airplay.quit()
+
+        cable = setup_window(folder, Phase.SEARCHING)
+        save(grab(cable), "cable")
+        cable.quit()
+        pump(0.2)
+
+        save(side_by_side([mirror, airplay_shot, settings_shot]), "overview")
+
+    # the icon beside the README's title
+    ASSETS.mkdir(exist_ok=True)
+    icons = ROOT / "brand" / "icons" / "02-waves"
+    for variant, name in (("icon", "handstream"), ("icon-light", "handstream-light")):
+        for suffix in (".png", ".svg", ".ico"):
+            shutil.copyfile(icons / f"{variant}{suffix}", ASSETS / f"{name}{suffix}")
+    print("assets/handstream*.png|svg|ico")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

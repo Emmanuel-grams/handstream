@@ -1,0 +1,32 @@
+diff --git a/renderers/audio_renderer.c b/renderers/audio_renderer.c
+index c95b651..c7ef4a0 100644
+--- a/renderers/audio_renderer.c
++++ b/renderers/audio_renderer.c
+@@ -194,6 +194,12 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
+             g_string_append (launch, "audioconvert ! audio/x-raw,format=S16BE,rate=44100,channels=2 ! ");
+             g_string_append (launch, "rtpL16pay ");
+             g_string_append (launch, artp_pipeline);
++            /* PhoneShare: keep timestamps when forwarding, so the forwarding sink can pace them */
++            if (i == 1) {
++                async = *audio_sync;
++            } else {
++                vsync = *video_sync;
++            }
+         }
+         renderer_type[i]->pipeline  = gst_parse_launch(launch->str, &error);
+ 	if (error) {
+diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
+index b6c1f1c..2b44d3b 100644
+--- a/renderers/video_renderer.c
++++ b/renderers/video_renderer.c
+@@ -410,6 +410,10 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+                     sync = false;
+                 }
+             }
++            if (rtp && !jpeg_pipeline) {
++                /* PhoneShare: keep timestamps when forwarding, so the forwarding sink can pace them */
++                sync = video_sync;
++            }
+             if (!strcmp(renderer_type[i]->codec, h264)) {
+                 char *pos = launch->str;
+                 while ((pos = strstr(pos,h265))){

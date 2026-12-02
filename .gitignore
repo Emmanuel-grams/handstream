@@ -1,0 +1,14 @@
+# the private Python environment (setup.cmd rebuilds it)
+.venv/
+__pycache__/
+*.pyc
+
+# build output (build.ps1)
+build/
+dist/
+releases/
+
+# made on each PC by setup.cmd; they hold this PC's paths
+*.lnk
+
+*.log

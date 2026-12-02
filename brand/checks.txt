@@ -1,0 +1,25 @@
+Share of each icon with a contrast of at least 3:1 against the taskbar, at 48 px (Microsoft: at least half)
+  Mirror       bare-dark on dark 100%   bare-light on light  99%   icon on light  66%   icon-light on light  50%   icon on dark  48%
+  Waves        bare-dark on dark  99%   bare-light on light  95%   icon on light  65%   icon-light on light  71%   icon on dark  38%
+  Desk         bare-dark on dark 100%   bare-light on light  98%   icon on light  50%   icon-light on light  63%   icon on dark  67%
+  Capture      bare-dark on dark  98%   bare-light on light  95%   icon on light  66%   icon-light on light  49%   icon on dark  45%
+  Control      bare-dark on dark  99%   bare-light on light  97%   icon on light  56%   icon-light on light  42%   icon on dark  61%
+  Larger       bare-dark on dark  99%   bare-light on light  98%   icon on light  48%   icon-light on light  36%   icon on dark  74%
+  Window       bare-dark on dark  99%   bare-light on light  97%   icon on light  48%   icon-light on light  29%   icon on dark  84%
+  Overlap      bare-dark on dark  98%   bare-light on light  95%   icon on light  57%   icon-light on light  38%   icon on dark  66%
+  Cable        bare-dark on dark  98%   bare-light on light  96%   icon on light  57%   icon-light on light  51%   icon on dark  50%
+Margin around the bare glyph at 256 px: left, top, right, bottom (at least 4), and how far its middle is from the icon's
+  Mirror       (61, 8, 61, 7)   middle off by +0.0, +0.5
+  Waves        (36, 8, 33, 13)   middle off by +1.5, -2.5
+  Desk         (7, 27, 14, 19)   middle off by -3.5, +4.0
+  Capture      (30, 8, 30, 6)   middle off by +0.0, +1.0
+  Control      (18, 8, 18, 6)   middle off by +0.0, +1.0
+  Larger       (7, 11, 14, 10)   middle off by -3.5, +0.5
+  Window       (7, 24, 7, 23)   middle off by +0.0, +0.5
+  Overlap      (11, 8, 11, 6)   middle off by +0.0, +1.0
+  Cable        (28, 8, 29, 10)   middle off by -0.5, -1.0
+How different any two icons are at 16 px in shades of grey (mean of 255, the closest pair)
+   29.0  Control / Overlap
+   29.9  Cable / Control
+   41.9  Cable / Overlap
+9 icons x 4 variants x 15 sizes; 0 problems
