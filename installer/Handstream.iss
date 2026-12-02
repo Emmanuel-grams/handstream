@@ -50,21 +50,27 @@ SetupLogging=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "startmenu"; Description: "Add Handstream to the Start menu"; GroupDescription: "Shortcuts:"
+Name: "startmenu\demo"; Description: "With Handstream demo, to try it with a simulated iPhone"; GroupDescription: "Shortcuts:"
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "Shortcuts:"
 
 [InstallDelete]
 ; the previous version's Python runtime and receiver go, so stale files never mix with new ones
 Type: filesandordirs; Name: "{app}\_internal"
 Type: filesandordirs; Name: "{app}\uxplay"
 Type: filesandordirs; Name: "{app}\licenses"
+; a shortcut unticked this time goes, even if an earlier install made it
+Type: files; Name: "{autoprograms}\{#AppName}.lnk"; Tasks: not startmenu
+Type: files; Name: "{autoprograms}\{#AppName} demo.lnk"; Tasks: not startmenu\demo
+Type: files; Name: "{autodesktop}\{#AppName}.lnk"; Tasks: not desktopicon
 
 [Files]
 Source: "{#SrcDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 ; The same AppUserModelID the app gives itself, so pinning it to the taskbar keeps one button.
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "Mirror and control your iPhone"; AppUserModelID: "Handstream"
-Name: "{autoprograms}\{#AppName} demo"; Filename: "{app}\{#AppExe}"; Parameters: "--demo"; Comment: "Try Handstream with a simulated iPhone"
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "Mirror and control your iPhone"; AppUserModelID: "Handstream"; Tasks: startmenu
+Name: "{autoprograms}\{#AppName} demo"; Filename: "{app}\{#AppExe}"; Parameters: "--demo"; Comment: "Try Handstream with a simulated iPhone"; Tasks: startmenu\demo
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon; AppUserModelID: "Handstream"
 
 [Run]

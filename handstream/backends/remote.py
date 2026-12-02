@@ -47,6 +47,14 @@ SIMULATED = "handstream.backends.simulated:SimulatedPhone"
 _EVENTS = ("status", "connected", "stream_reset", "rotation", "clipboard", "notice", "stream_info")
 _STOP_SECONDS = 8.0  # time for the connection process to release the phone before it is ended
 _RESTART_SECONDS = 2.0
+# The connection process exits with this when the code for the phone cannot even be loaded (a part
+# missing from the installed app, say). Trying again at once would only fail again.
+CANNOT_LOAD = 78  # EX_CONFIG in BSD's sysexits.h: something is missing from the installation
+_RETRY_LOAD_SECONDS = 60.0
+CANNOT_LOAD_TEXT = (
+    "Handstream could not load the part that connects to the phone. Reinstalling Handstream should fix "
+    "this. The details are in its log."
+)
 
 
 class ConnectionLost(NotSupported):
@@ -117,6 +125,11 @@ class RemoteBackend(PhoneBackend):
                 with contextlib.suppress(Exception):
                     ours.close()
             await loop.run_in_executor(None, process.join, 2)
+            if process.exitcode == CANNOT_LOAD:
+                logger.warning("the connection process could not load %s; trying again in a minute", self.target)
+                self.events.status(Status(Phase.FAILED, CANNOT_LOAD_TEXT))
+                await asyncio.sleep(_RETRY_LOAD_SECONDS)
+                continue
             logger.warning("the connection process ended (exit code %s); starting it again", process.exitcode)
             self.events.status(Status(Phase.SEARCHING, "The connection stopped unexpectedly. Reconnecting."))
             await asyncio.sleep(_RESTART_SECONDS)
@@ -284,11 +297,16 @@ def serve(connection: Connection, target: str, log_level: int, options: Optional
     logging.getLogger("pymobiledevice3").setLevel(logging.ERROR)  # can log protocol traffic
     sys.setswitchinterval(0.001)
 
-    if target == SIMULATED:  # it draws with Qt, which needs an application object; no window
-        _app = drawing_app()  # noqa: F841
-
-    module_name, class_name = target.split(":")
-    backend_class = getattr(importlib.import_module(module_name), class_name)
+    try:
+        if target == SIMULATED:  # it draws with Qt, which needs an application object; no window
+            _app = drawing_app()  # noqa: F841
+        module_name, class_name = target.split(":")
+        backend_class = getattr(importlib.import_module(module_name), class_name)
+    except Exception:
+        # Said in the window's log. Left to escape, it would be printed to an error stream that an
+        # app without a console doesn't have, and Windows would show that failure in a box instead.
+        logging.getLogger("handstream").exception("the connection process could not load %s", target)
+        raise SystemExit(CANNOT_LOAD) from None
     loop = asyncio.SelectorEventLoop()  # the tunnel's network stack needs a selector loop
     asyncio.set_event_loop(loop)
 

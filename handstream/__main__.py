@@ -95,7 +95,12 @@ def main() -> int:
     parser.add_argument("--demo", action="store_true", help="use a simulated iPhone instead of a real one")
     parser.add_argument("--verbose", action="store_true", help="log more detail")
     parser.add_argument("--tray", action="store_true", help="start in the notification area, without the window")
+    parser.add_argument("--self-test", metavar="REPORT", help=argparse.SUPPRESS)  # build.ps1's check
     args = parser.parse_args()
+    if args.self_test:
+        from .selftest import run
+
+        return run(args.self_test)
     # Decoding, drawing and the phone connection each run on a thread and take turns with Python's
     # lock. Shorter turns keep any one of them from making the others wait.
     sys.setswitchinterval(0.001)

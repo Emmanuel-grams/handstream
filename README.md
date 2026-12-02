@@ -25,8 +25,9 @@
 ## Start
 
 Run `Handstream-Setup-<version>.exe`. It installs Handstream for you only, with no admin rights, into
-`%LOCALAPPDATA%\Programs\Handstream`, and adds **Handstream** and **Handstream demo** (a simulated
-iPhone, no phone needed) to the Start menu. Uninstall it from Settings › Apps.
+`%LOCALAPPDATA%\Programs\Handstream`. You choose its shortcuts: **Handstream** and **Handstream demo**
+(a simulated iPhone, no phone needed) in the Start menu, and Handstream on the desktop. Uninstall it
+from Settings › Apps.
 
 Needs Windows 10/11, the Apple Devices app or iTunes, and a USB cable that carries data. AirPlay mode
 also needs Apple's Bonjour service, which comes with iTunes (or Apple's *Bonjour Print Services for

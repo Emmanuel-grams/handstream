@@ -8,7 +8,7 @@ from unittest import mock
 import psutil
 
 from handstream.backends import remote
-from handstream.backends.base import BackendEvents, Button, ClipboardContent, Contact, NotSupported, Phase
+from handstream.backends.base import BackendEvents, Button, ClipboardContent, Contact, NotSupported, Phase, Status
 from tests import fake_remote
 
 TARGET = "tests.fake_remote:FakeRemotePhone"
@@ -151,6 +151,33 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(self.task, return_exceptions=True)
         with self.assertRaises(NotSupported):
             await self.backend.touch([Contact(0, 0.5, 0.5)])
+
+
+class LoadFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_code_that_cannot_load_is_logged_and_shown_not_restarted_at_once(self) -> None:
+        statuses = []
+        backend = remote.RemoteBackend(
+            events=BackendEvents(status=statuses.append), target="tests.fake_unloadable:Phone"
+        )
+        # The quick restart after a crash would come within this test; the slow one after a load failure not.
+        with mock.patch.object(remote, "_RESTART_SECONDS", 0.05), self.assertLogs("handstream", logging.WARNING) as logs:
+            task = asyncio.create_task(backend.run())
+            try:
+                end = asyncio.get_running_loop().time() + 30
+                while not statuses:
+                    self.assertLess(asyncio.get_running_loop().time(), end, "no status came")
+                    await asyncio.sleep(0.02)
+                first = backend._process
+                await asyncio.sleep(1.0)
+                self.assertIs(backend._process, first)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(statuses, [Status(Phase.FAILED, remote.CANNOT_LOAD_TEXT)])
+        self.assertEqual(first.exitcode, remote.CANNOT_LOAD)
+        text = "\n".join(logs.output)
+        self.assertIn("could not load tests.fake_unloadable:Phone", text)
+        self.assertIn("no-such-package-handstream-tests", text)  # the reason itself reaches the log
 
 
 if __name__ == "__main__":

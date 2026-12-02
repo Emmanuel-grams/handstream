@@ -28,7 +28,9 @@ try {
     # collected, with its icon and the intro's pictures. pytun_pmd3 is left out: it makes a kernel
     # network adapter with Wintun, whose DLL
     # carries a driver, and Handstream only ever uses pymobiledevice3's userspace tunnel; a small
-    # stand-in takes its place (tools\pyinstaller\no_kernel_tunnel.py).
+    # stand-in takes its place (tools\pyinstaller\no_kernel_tunnel.py). pyimg4 looks up its own
+    # version when it loads, so its package details come along; without them the phone's code can't
+    # start. The self-test below finds any other such gap.
     & $py -m PyInstaller --noconfirm --clean --windowed --name Handstream `
         --icon "$root\handstream\icon.ico" `
         --version-file "$root\build\version_info.txt" `
@@ -36,11 +38,19 @@ try {
         --collect-submodules handstream `
         --collect-data handstream `
         --collect-data pymobiledevice3 `
+        --copy-metadata pyimg4 `
         --exclude-module pytun_pmd3 `
         --runtime-hook "$root\tools\pyinstaller\no_kernel_tunnel.py" `
         --exclude-module tkinter `
         "$root\run.pyw"
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
+
+    # The built app loads every part of itself once, as it will with a phone connected
+    # (handstream\selftest.py). It has no console, so it reports into a file.
+    $report = "$root\build\self-test.txt"
+    $check = Start-Process "$out\Handstream.exe" -ArgumentList "--self-test", "`"$report`"" -Wait -PassThru
+    if ($check.ExitCode -ne 0) { throw "The built app is missing something:`n$(Get-Content -Raw $report)" }
+    Write-Host (Get-Content $report -TotalCount 1)
 
     # AirPlay mode: UxPlay and the part of GStreamer it uses, with their licences.
     & $py "$root\tools\bundle_uxplay.py" "$out\uxplay"
