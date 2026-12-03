@@ -103,7 +103,7 @@ class Recorder:
         codec: str = "hevc",
         rotation: int = 0,
         problem: Callable[[str], None] = lambda message: None,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.perf_counter,  # exact: time.monotonic() moves in 15.6 ms steps on Windows
     ) -> None:
         self.first_path = path
         self._codec, self._rotation = codec, rotation

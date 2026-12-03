@@ -103,6 +103,9 @@ def frame_as_exact(frame: VideoFrame) -> Exact:
 # at once. Beyond this much it is dropped, and a recording waits for the next keyframe.
 _RECENT_BYTES = 48 * 1024 * 1024
 _PRE_ROLL = 1.0  # seconds of what came before the record button that a recording keeps; older is skipped through
+# Recordings are timed with the exact clock. time.monotonic() moves in 15.6 ms steps on Windows, which
+# would show pictures 60 a second for 0, 15.6 or 31.2 ms in a recording instead of an even 16.7.
+record_clock = time.perf_counter
 
 
 # Where the picture sits in the video, learned from exact captures: (video w, h, exact w, h) -> rect.
@@ -302,15 +305,15 @@ class Session(QObject):
         return placement(frame, self.screen_size)
 
     def _on_unit(self, data: bytes, is_key: bool) -> None:
-        now = time.monotonic()
-        self._unit_sizes.append((now, len(data)))
+        arrived = record_clock()
+        self._unit_sizes.append((time.monotonic(), len(data)))
         if self._decoder is not None:
             self._decoder.feed(data, is_key)
         with self._lock:
             if self._recorder is not None:
-                self._recorder.video(data, is_key, now)
+                self._recorder.video(data, is_key, arrived)
             if self._keep_recent:
-                self._remember(data, is_key, now)
+                self._remember(data, is_key, arrived)
 
     def _remember(self, data: bytes, is_key: bool, when: float) -> None:
         if is_key:
@@ -327,7 +330,7 @@ class Session(QObject):
     def _on_sound(self, pcm: bytes, rate: int) -> None:
         recorder = self._recorder
         if recorder is not None:
-            recorder.sound(pcm, rate)
+            recorder.sound(pcm, rate, record_clock())
 
     def _on_stream_reset(self, codec: str = "hevc") -> None:
         if self._decoder is not None:
@@ -566,8 +569,8 @@ class Session(QObject):
         """Record the stream and the sound to ``path``, and to "name (2)" and on when the phone turns."""
         if self._recorder is not None:
             return
-        now = time.monotonic()
-        recorder = Recorder(path, self._codec, self._rotation, self.recording_failed.emit)
+        now = record_clock()
+        recorder = Recorder(path, self._codec, self._rotation, self.recording_failed.emit, record_clock)
         with self._lock:
             # What came since the last keyframe goes first, so the file starts with the picture as it is.
             # Anything older than a moment is skipped through in a few milliseconds.

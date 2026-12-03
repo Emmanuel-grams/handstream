@@ -1,14 +1,18 @@
 """Recording: the phone's stream put into an MP4 as it is, with the sound."""
 
 import tempfile
+import time
 import unittest
 from fractions import Fraction
 from pathlib import Path
+from unittest import mock
 
 import av
 import numpy as np
 
+from handstream.core import session as session_module
 from handstream.core.recorder import SOUND_RATE, Recorder, part_path
+from handstream.core.session import Session
 
 W, H, FPS = 320, 704, 30
 
@@ -133,6 +137,47 @@ class RecorderTests(unittest.TestCase):
             recorder.close()
         self.assertEqual(len(self.problems), 1)
         self.assertTrue(self.problems[0].startswith("Recording stopped"))
+
+
+class RecordingClockTests(unittest.TestCase):
+    """What is recorded is timed with the exact clock, so the pictures keep their spacing in the file
+    (time.monotonic() moves in 15.6 ms steps on Windows)."""
+
+    def setUp(self) -> None:
+        self.session = Session(lambda events: None)  # never started: only what it records is looked at
+        self.seen: list[tuple[str, float]] = []
+        self.recorder = mock.Mock()
+        self.recorder.video.side_effect = lambda data, key, when: self.seen.append(("video", when))
+        self.recorder.sound.side_effect = lambda pcm, rate, when: self.seen.append(("sound", when))
+        self.addCleanup(setattr, self.session, "_recorder", None)
+
+    @staticmethod
+    def wait(seconds: float) -> None:
+        end = time.perf_counter() + seconds
+        while time.perf_counter() < end:
+            pass
+
+    def test_pictures_and_sound_are_timed_to_the_millisecond(self) -> None:
+        self.session._recorder = self.recorder
+        for i in range(12):
+            self.session._on_unit(b"unit", i == 0)
+            self.wait(0.005)
+        gaps = np.diff([when for _, when in self.seen]) * 1000
+        self.assertTrue(all(4.5 <= gap < 15 for gap in gaps), f"{gaps.round(2)} ms")  # not 0 or 15.6
+        self.session._on_sound(bytes(4 * 480), SOUND_RATE)
+        kind, when = self.seen[-1]
+        self.assertEqual(kind, "sound")
+        self.assertAlmostEqual(when, time.perf_counter(), delta=0.05)  # the same clock as the pictures
+
+    def test_the_video_from_just_before_keeps_its_times(self) -> None:
+        self.session.keep_recent_video(True)
+        for i in range(3):
+            self.session._on_unit(b"unit", i == 0)
+            self.wait(0.005)
+        kept = [when for _, _, when in self.session._recent]
+        with mock.patch.object(session_module, "Recorder", return_value=self.recorder):
+            self.session.start_recording(Path(tempfile.gettempdir(), "never written.mp4"))
+        self.assertEqual([when for _, when in self.seen], kept)  # measured on the same clock: as they came
 
 
 if __name__ == "__main__":
