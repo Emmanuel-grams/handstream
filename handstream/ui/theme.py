@@ -1,6 +1,6 @@
-"""Handstream's colours. Dark is its own look and the default; with "Follow Windows" on in the
-settings, it is light when Windows' apps are light, and Windows' own high-contrast colours when
-high contrast is on.
+"""Handstream's colours: the EG family's (Freepad, EG Player), with its orange accent. Dark is the
+default; with "Follow Windows" on in the settings, it is light when Windows' apps are light, and
+Windows' own high-contrast colours when high contrast is on.
 
 Every colour the window, the settings and the rail's icons use comes from here, so a theme is one
 set of values and nothing is drawn in a colour of its own.
@@ -23,6 +23,7 @@ class Theme:
     name: str
     window: str  # behind the phone and the setup page
     panel: str  # the rail, the strip, the settings
+    field: str  # wells, such as the quality switch's
     line: str  # hairlines between parts
     divider: str  # between groups of buttons
     raised: str  # under the pointer
@@ -53,10 +54,6 @@ class Theme:
     float_on_bg: str
     tip_bg: str
     tip_border: str
-    secondary_bg: str
-    secondary_border: str
-    secondary_hover: str
-    secondary_hover_border: str
     scroll: str
     record: str  # recording, and the battery when low
     exact: tuple[str, str]  # the pill: text, background
@@ -71,90 +68,89 @@ class Theme:
         return colour.redF(), colour.greenF(), colour.blueF()
 
 
+# EG's dark tokens: window #151517, panel #1a1a1d, field #111113, line #26262a, border #35353b, text
+# #e6e6ea / #a0a0aa / #74747e, and the orange #ff7a3d with dark ink on it. Words keep 4.5:1 on what
+# they sit on, icons and edges 3:1.
 DARK = Theme(
     name=DARK_NAME,
-    window="#0e0f12",
-    panel="#15171c",
-    line="#23262d",
-    divider="#262a32",
-    raised="#24272f",
-    pressed="#2e323c",
-    text="#e8e9ec",
-    text2="#b7bbc5",
-    muted="#969ba6",
-    strong="#ffffff",
-    icon="#c3c6cd",
-    icon_hover="#ffffff",
-    icon_on="#8cc8ff",
-    icon_off="#5d616b",
-    on_bg="rgba(59, 130, 196, 0.24)",
-    on_bg_hover="rgba(59, 130, 196, 0.34)",
-    focus="#3b82c4",
-    seg="#a9adb7",
-    seg_on_bg="#2a2e37",
-    seg_on="#ffffff",
-    note_line="#2d3440",
-    accent="#0a6ed1",
-    accent_hover="#1a7fe3",
-    accent_pressed="#085bb0",
-    accent_text="#ffffff",
-    link="#6cb4ff",
-    link_hover="#9acbff",
-    float_bg="rgba(21, 23, 28, 200)",
-    float_border="#343842",
-    float_on_bg="#14406b",
-    tip_bg="#23262d",
-    tip_border="#343842",
-    secondary_bg="#262a33",
-    secondary_border="#3a3f4a",
-    secondary_hover="#2e323c",
-    secondary_hover_border="#4a505c",
-    scroll="#3a3f4a",
+    window="#151517",
+    panel="#1a1a1d",
+    field="#111113",
+    line="#26262a",
+    divider="#35353b",
+    raised="#262629",  # EG's hover: white at 6% on the panel
+    pressed="#2e2e31",
+    text="#e6e6ea",
+    text2="#a0a0aa",
+    muted="#a0a0aa",
+    strong="#e6e6ea",
+    icon="#c6c6cd",  # between text and text2, as EG's icons are
+    icon_hover="#e6e6ea",
+    icon_on="#ff7a3d",
+    icon_off="#4b4b52",
+    on_bg="rgba(255, 122, 61, 0.16)",  # EG's accentSoft
+    on_bg_hover="rgba(255, 122, 61, 0.24)",
+    focus="#ff7a3d",
+    seg="#a0a0aa",
+    seg_on_bg="#2c2c2e",  # the chosen one in a well: the field, 13% towards the text
+    seg_on="#e6e6ea",
+    note_line="#35353b",
+    accent="#ff7a3d",
+    accent_hover="#ff8f5c",
+    accent_pressed="#e86f37",
+    accent_text="#17120f",  # EG's ink on orange
+    link="#ff7a3d",
+    link_hover="#ff9463",
+    float_bg="rgba(26, 26, 29, 210)",
+    float_border="#35353b",
+    float_on_bg="#4c2f24",
+    tip_bg="#242428",
+    tip_border="#35353b",
+    scroll="#3e3e41",
     record="#ff6b5e",
     exact=("#7ee2a8", "#12301f"),
     partly=("#a9d7f5", "#132a3d"),
     live=("#e8c987", "#33291a"),
+    intro_text=("#ffffff", "#c9c9d0"),
 )
 
-# The same parts in the EG family's light colours; text and icons keep at least 4.5:1 on what they sit on.
+# EG's light tokens, with the orange a little darker, and darker still where it colours words or
+# rings what has the focus.
 LIGHT = Theme(
     name=LIGHT_NAME,
     window="#eeeef1",
     panel="#f6f6f8",
+    field="#ffffff",
     line="#e0e0e5",
     divider="#d0d0d7",
     raised="#e6e6eb",
     pressed="#dcdce2",
     text="#1d1d22",
-    text2="#3f3f47",
+    text2="#5a5a64",
     muted="#5a5a64",
     strong="#1d1d22",
-    icon="#3f3f47",
+    icon="#38383f",
     icon_hover="#1d1d22",
-    icon_on="#0a5fb4",
-    icon_off="#a3a3ad",
-    on_bg="rgba(10, 110, 209, 0.14)",
-    on_bg_hover="rgba(10, 110, 209, 0.22)",
-    focus="#0a6ed1",
+    icon_on="#b1552a",
+    icon_off="#b7b7be",
+    on_bg="rgba(236, 113, 56, 0.14)",
+    on_bg_hover="rgba(236, 113, 56, 0.22)",
+    focus="#b1552a",
     seg="#5a5a64",
-    seg_on_bg="#ffffff",
+    seg_on_bg="#e8e8e8",
     seg_on="#1d1d22",
     note_line="#d0d0d7",
-    accent="#0a6ed1",
-    accent_hover="#0b62bb",
-    accent_pressed="#09549f",
-    accent_text="#ffffff",
-    link="#0a5fb4",
-    link_hover="#084b8e",
+    accent="#ec7138",
+    accent_hover="#db6934",
+    accent_pressed="#cb6130",
+    accent_text="#17120f",
+    link="#9d4c25",
+    link_hover="#894220",
     float_bg="rgba(246, 246, 248, 220)",
     float_border="#d0d0d7",
-    float_on_bg="#d6e7f8",
+    float_on_bg="#f4dbd1",
     tip_bg="#ffffff",
     tip_border="#d0d0d7",
-    secondary_bg="#ffffff",
-    secondary_border="#d0d0d7",
-    secondary_hover="#f0f0f3",
-    secondary_hover_border="#b9b9c2",
     scroll="#c4c4cc",
     record="#cf3527",
     exact=("#1f6b43", "#d9f2e4"),
@@ -180,6 +176,7 @@ def contrast(palette: QPalette) -> Theme:
         name=CONTRAST_NAME,
         window=window,
         panel=window,
+        field=window,
         line=text,
         divider=text,
         raised=highlight,
@@ -210,10 +207,6 @@ def contrast(palette: QPalette) -> Theme:
         float_on_bg=highlight,
         tip_bg=window,
         tip_border=text,
-        secondary_bg=window,
-        secondary_border=text,
-        secondary_hover=highlight,
-        secondary_hover_border=text,
         scroll=text,
         record=highlighted,
         exact=(text, window),
@@ -297,13 +290,15 @@ def _faint(colour: str, alpha: float) -> str:
 
 
 def main_style(t: Theme) -> str:
+    """The window in EG's shapes: controls with 6 px corners, a segmented well for the quality switch,
+    menus on a raised panel, and one orange button per page."""
     record_bg = t.record_bg or _faint(t.record, 0.18)
-    return f"""
+    sheet = f"""
 QMainWindow, QWidget#body {{ background: {t.window}; }}
 QWidget {{ color: {t.text}; font-family: "Segoe UI"; font-size: 13px; }}
 QWidget#rail {{ background: {t.panel}; border-left: 1px solid {t.line}; }}
 QWidget#strip {{ background: {t.panel}; border-top: 1px solid {t.line}; }}
-QToolButton {{ border: none; border-radius: 8px; padding: 0; background: transparent; color: {t.icon}; }}
+QToolButton {{ border: none; border-radius: 6px; padding: 0; background: transparent; color: {t.icon}; }}
 QToolButton:hover {{ background: {t.raised}; color: {t.icon_hover}; }}
 QToolButton:pressed {{ background: {t.pressed}; }}
 QToolButton:checked {{ background: {t.on_bg}; color: {t.icon_on}; }}
@@ -311,7 +306,9 @@ QToolButton:checked:hover {{ background: {t.on_bg_hover}; }}
 QToolButton:disabled {{ color: {t.icon_off}; }}
 QToolButton:focus {{ outline: none; border: 1px solid {t.focus}; }}
 QToolButton#record:checked {{ background: {record_bg}; color: {t.record}; }}
-QToolButton#seg {{ padding: 3px 10px; border-radius: 6px; color: {t.seg}; font-size: 12px; }}
+QFrame#well {{ background: {t.field}; border: 1px solid {t.line}; border-radius: 7px; }}
+QToolButton#seg {{ padding: 2px 10px; border-radius: 5px; color: {t.seg}; font-size: 12px; }}
+QToolButton#seg:hover {{ background: transparent; color: {t.text}; }}
 QToolButton#seg:checked {{ background: {t.seg_on_bg}; color: {t.seg_on}; }}
 QFrame#divider {{ background: {t.divider}; margin: 4px 0; }}
 QLabel#muted {{ color: {t.muted}; font-size: 12px; }}
@@ -321,16 +318,32 @@ QLabel#low {{ color: {t.record}; font-size: 12px; font-weight: 600; }}
 QLabel#title {{ font-size: 22px; font-weight: 600; }}
 QLabel#text {{ color: {t.text2}; font-size: 14px; }}
 QLabel#note {{ color: {t.muted}; font-size: 12px; border-left: 2px solid {t.note_line}; padding-left: 10px; }}
-QPushButton {{ background: {t.accent}; color: {t.accent_text}; border: none; border-radius: 8px; padding: 10px 20px; font-weight: 600; }}
-QPushButton:hover {{ background: {t.accent_hover}; }}
-QPushButton:pressed {{ background: {t.accent_pressed}; }}
-QPushButton#link {{ background: transparent; color: {t.link}; padding: 4px 0; font-weight: 400; }}
+QPushButton {{ background: {t.accent}; color: {t.accent_text}; border: 1px solid {t.accent}; border-radius: 6px; padding: 6px 18px; font-weight: 600; }}
+QPushButton:hover {{ background: {t.accent_hover}; border-color: {t.accent_hover}; }}
+QPushButton:pressed {{ background: {t.accent_pressed}; border-color: {t.accent_pressed}; }}
+QPushButton:focus {{ outline: none; border: 1px solid {t.text}; }}
+QPushButton#link {{ background: transparent; color: {t.link}; border: none; padding: 4px 0; font-weight: 400; }}
 QPushButton#link:hover {{ color: {t.link_hover}; text-decoration: underline; }}
 QToolButton#float {{ background: {t.float_bg}; border: 1px solid {t.float_border}; border-radius: 16px; }}
 QToolButton#float:hover {{ background: {t.raised}; }}
 QToolButton#float:checked {{ background: {t.float_on_bg}; border-color: {t.focus}; color: {t.icon_on}; }}
-QToolTip {{ background: {t.tip_bg}; color: {t.text}; border: 1px solid {t.tip_border}; padding: 4px 6px; }}
+QToolTip {{ background: {t.tip_bg}; color: {t.text}; border: 1px solid {t.tip_border}; padding: 5px 8px; }}
+QMenu {{ background: {t.tip_bg}; border: 1px solid {t.tip_border}; padding: 5px; }}
+QMenu::item {{ padding: 6px 28px 6px 12px; border-radius: 5px; margin: 0 1px; background: transparent; }}
+QMenu::item:selected {{ background: {t.on_bg}; color: {t.text}; }}
+QMenu::item:disabled {{ color: {t.muted}; background: transparent; }}
+QMenu::item:default {{ font-weight: 600; }}
+QMenu::separator {{ height: 1px; background: {t.line}; margin: 5px 6px; }}
+QMessageBox {{ background: {t.panel}; }}
 """
+    if t.name == CONTRAST_NAME:  # edges instead of shades
+        sheet += f"""
+QToolButton:hover {{ border: 1px solid {t.text}; }}
+QToolButton:checked {{ border: 1px solid {t.focus}; }}
+QFrame#well {{ border-color: {t.text}; }}
+QMenu::item:selected {{ background: {t.focus}; color: {t.icon_on}; }}
+"""
+    return sheet
 
 
 __all__ = [

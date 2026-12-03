@@ -221,6 +221,8 @@ def set_caption(window: QWidget, k: Tokens) -> None:
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), 4)  # DWMWA_USE_IMMERSIVE_DARK_MODE
         c = k.panel
         ref = ctypes.c_uint(c.red() | c.green() << 8 | c.blue() << 16)
+        if k.contrast:
+            ref = ctypes.c_uint(0xFFFFFFFF)  # DWMWA_COLOR_DEFAULT: Windows' contrast colours
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(ref), 4)  # DWMWA_CAPTION_COLOR
     except (AttributeError, OSError):
         pass  # older Windows: its own title bar

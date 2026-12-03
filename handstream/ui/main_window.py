@@ -683,6 +683,13 @@ class MainWindow(QMainWindow):
         row.addSpacing(6)
         for widget in (self._battery_icon, self._battery_text):
             widget.hide()
+        # The quality switch: EG's segmented control, the chosen one a lighter pill in a well.
+        well = QFrame(objectName="well")
+        well.setFixedHeight(26)
+        choices = QHBoxLayout(well)
+        choices.setContentsMargins(2, 2, 2, 2)
+        choices.setSpacing(2)
+        row.addWidget(well)
         self._quality_group = QButtonGroup(self)
         self._quality_buttons: dict[Quality, QToolButton] = {}
         for quality, label, tip in (
@@ -691,6 +698,7 @@ class MainWindow(QMainWindow):
             (Quality.EXACT, "Exact", "Lossless captures only: pixel-exact, at a low frame rate"),
         ):
             button = QToolButton(objectName="seg")
+            button.setFixedHeight(20)
             button.setText(label)
             button.setToolTip(tip)
             button.setCheckable(True)
@@ -698,7 +706,7 @@ class MainWindow(QMainWindow):
             button.clicked.connect(lambda _=False, q=quality: self._set_quality(q))
             self._quality_group.addButton(button)
             self._quality_buttons[quality] = button
-            row.addWidget(button)
+            choices.addWidget(button)
         return strip
 
     def _set_controls_visible(self, streaming: bool) -> None:
@@ -1277,6 +1285,10 @@ class MainWindow(QMainWindow):
         if self.isFullScreen():
             self._toggle_full_screen()
 
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self._colour_title_bar()  # a borderless switch makes the window anew, without it
+
     def nativeEvent(self, event_type, message):  # type: ignore[override]
         """While an edge is dragged, keep the picture the phone's exact shape: no bars around it."""
         if sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG":
@@ -1595,6 +1607,7 @@ class MainWindow(QMainWindow):
         self._theme = t
         Glyph.use(t)
         self.setStyleSheet(theme.main_style(t))
+        self._colour_title_bar()
         self.view.set_theme(t)
         if self._settings_dialog is not None:
             self._settings_dialog.set_theme(t)
@@ -1603,6 +1616,14 @@ class MainWindow(QMainWindow):
         if self._battery is not None:
             self._show_battery()
         self._apply_waves()
+
+    def _colour_title_bar(self) -> None:
+        """Windows 11 draws the title bar in the panel's colour, as in the other EG apps; with high
+        contrast, in Windows' own colours."""
+        from .eg import set_caption, tokens
+
+        if self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            set_caption(self, tokens(self._theme))
 
     def _follow_windows(self) -> None:
         """Windows changed its colours, contrast or animation effects (or may have, while hidden)."""

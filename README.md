@@ -101,8 +101,7 @@ Close the window and Handstream keeps running in the notification area, ready fo
 </p>
 
 The gear on the setup page, the gear at the bottom of the rail, or **Settings…** in the notification
-area. Every choice takes effect at once, with a switch, in groups on cards, as in the other EG apps;
-they follow Windows' light, dark and contrast themes when Handstream does.
+area. Every choice takes effect at once, with a switch, in groups on cards.
 
 - **Keep running when the window is closed** (on): in the notification area. When it's off, closing
   the window quits.
@@ -218,11 +217,10 @@ On screen, colors are converted from the phone's wide-color space to your monito
 
 The buttons on the right are in two parts. At the top is what acts on the phone: Home, app switcher,
 lock; volume and rotate; highlight text, paste, screenshot, and record when that extra is on. At the
-bottom is how the window and
-Handstream behave: actual pixels (1:1), full screen, hide the controls, keep on top; then sound on
-this PC, copy from the phone, Wi-Fi, the AirPlay delay, cable or AirPlay, About, and the settings. A
-button that is on has a blue tint; the record button turns red while it records. Over AirPlay, only
-the buttons that work there are shown.
+bottom is how the window and Handstream behave: actual pixels (1:1), full screen, hide the controls,
+keep on top; then sound on this PC, copy from the phone, Wi-Fi, the AirPlay delay, cable or AirPlay,
+About, and the settings. A button that is on turns orange; the record button turns red while it
+records. Over AirPlay, only the buttons that work there are shown.
 
 With the controls hidden the window has no frame or title bar: just the phone's screen. Drag it to
 move it (Ctrl+drag in the cable modes, where a drag is a swipe on the phone) and drag its edges to

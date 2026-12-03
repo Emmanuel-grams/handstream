@@ -648,11 +648,13 @@ class VideoView(QOpenGLWidget):
         # Dim everything but the text, so it is plain that this is a frozen, selectable picture.
         p.save()
         p.setPen(Qt.PenStyle.NoPen)
-        p.fillRect(QRectF(ox, oy, view.width / ratio, view.height / ratio), QColor(8, 12, 22, 70))
+        p.fillRect(QRectF(ox, oy, view.width / ratio, view.height / ratio), QColor(10, 10, 12, 70))
         p.setBrush(QColor(255, 255, 255, 26))
         for w in selection.words:
             p.drawRoundedRect(rect(w), 2, 2)
-        p.setBrush(QColor(10, 132, 255, 110))
+        chosen = QColor(self._theme.accent)  # the theme's accent, see-through over the phone's words
+        chosen.setAlpha(110)
+        p.setBrush(chosen)
         # One block per line, so a selection reads as a highlight and not as separate boxes.
         line: Optional[int] = None
         block = QRectF()

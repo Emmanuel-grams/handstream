@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QWidget
 
 NAME = "Handstream"
 PICTURES = Path(__file__).resolve().parent.parent / "assets" / "intro"
-BACKGROUND = QColor("#0e0f12")  # the window's own, in the dark theme
+BACKGROUND = QColor("#151517")  # the window's own, in the dark theme
 # Where the waves start, in the 512 px pictures: the phone's top right corner.
 WAVE_ORIGIN = QPointF(241, 228)
 
