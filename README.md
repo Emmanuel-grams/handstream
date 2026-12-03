@@ -46,7 +46,7 @@ Apple's developer image. It explains each one and does nothing until you agree.
 ## Three ways to connect
 
 <p align="center">
-  <img src="docs/cable.png" width="400" alt="The first step over the cable: connect your iPhone">
+  <img src="docs/cable.png" width="400" alt="The first step over the cable: connect your iPhone, over orange waves">
   <img src="docs/airplay.png" width="400" alt="Waiting for AirPlay, with the password to enter on the phone">
 </p>
 
@@ -97,14 +97,16 @@ Close the window and Handstream keeps running in the notification area, ready fo
 ## Settings
 
 <p align="center">
-  <img src="docs/settings.png" width="480" alt="The settings: what closing does, what happens when mirroring stops, the AirPlay password, the intro, starting with Windows, and the extras">
+  <img src="docs/settings.png" width="480" alt="The settings, in groups on dark cards with orange switches: the window, the AirPlay password, starting, the waves with their colour sets and speed, and the extras">
 </p>
 
 The gear on the setup page, the gear at the bottom of the rail, or **Settings…** in the notification
-area. Every choice takes effect at once.
+area. Every choice takes effect at once, with a switch, in groups on cards, as in the other EG apps;
+they follow Windows' light, dark and contrast themes when Handstream does.
 
-- **When I close the window:** keep running in the notification area (the default), or quit.
-- **When the phone stops mirroring:** go to the notification area (the default), or keep the window open.
+- **Keep running when the window is closed** (on): in the notification area. When it's off, closing
+  the window quits.
+- **Go to the notification area when mirroring stops** (on). When it's off, the window stays open.
 - **AirPlay password:** six digits, made at random on this PC for this PC. **New password** makes
   another: never one this PC has had before, never one of the easy ones (123456, 111111, 121212), and
   never the same as another PC's, even when settings are copied from one PC to another. Phones that
@@ -113,12 +115,33 @@ area. Every choice takes effect at once.
   and it steps aside the moment the phone's picture arrives. With Windows' animation effects off, it
   doesn't play.
 - **Start with Windows, in the notification area** (off by default).
+- **Waves on the connect page** (on). Soft ribbons of light drift slowly behind the connect page, in the
+  EG family's near-black and orange. Choose Orange, Blue, Green, Purple or Graphite, or your own
+  background and waves colours, and Slow, Normal or Fast. Details [below](#waves).
 - **Extras:** seven more things Handstream can do, each off until you turn it on, except telling you
   about a new version. They are described [below](#extras).
 
 <p align="center">
   <img src="docs/intro.png" width="320" alt="The intro: Handstream's icon and name">
 </p>
+
+### Waves
+
+<p align="center">
+  <img src="docs/waves.png" width="760" alt="The connect page three times: with orange waves on near-black, with blue waves, and in the light theme with pale orange waves">
+  <br><sub>Orange, the colours Handstream comes with; Blue; and the light theme.</sub>
+</p>
+
+- They are drawn pixel for pixel at your screen's own resolution, up to 2K (2560 x 1440); on a larger
+  screen, a large window's waves are drawn at 2K and enlarged smoothly.
+- They move only while the connect page is open: not while the phone is mirrored, and not while the
+  window is minimised or in the notification area. Moving, they took 6 to 7% of one processor core at
+  the window's usual size and 11 to 15% maximised on a 1080p screen, on the PC they were measured on;
+  at other times, nothing.
+- With Windows' animation effects off they stand still, and with Windows' high contrast the page is plain.
+- The words stay readable: the waves fade out behind them, and a background colour you choose is
+  darkened as far as it takes for every word to keep at least 4.5:1 contrast. With the light theme
+  (**Follow Windows**, an extra), the page is a pale shade of the background colour.
 
 ## Extras
 

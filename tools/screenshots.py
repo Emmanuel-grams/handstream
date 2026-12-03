@@ -5,6 +5,7 @@ r"""Takes the README's pictures with the simulated iPhone, in settings of their 
     docs/text.png         words on the phone's screen highlighted to copy
     docs/airplay.png      waiting for AirPlay, with the password
     docs/cable.png        the first step over the cable
+    docs/waves.png        the connect page's waves: the EG orange, blue, and the light theme
     docs/settings.png     the settings, all of them
     docs/extras.png       some extras on: the battery, a recording, a tap shown; and the light theme
     docs/tray.png         the menu in the notification area
@@ -43,7 +44,7 @@ from handstream.core import passwords  # noqa: E402
 from handstream.core.session import Session  # noqa: E402
 from handstream.ui import intro as intro_module  # noqa: E402
 from handstream.ui import main_window as main_window_module  # noqa: E402
-from handstream.ui import preferences, theme  # noqa: E402
+from handstream.ui import preferences, theme, waves  # noqa: E402
 from handstream.ui.main_window import MainWindow  # noqa: E402
 
 DOCS, ASSETS = ROOT / "docs", ROOT / "assets"
@@ -120,11 +121,11 @@ def streaming_window(folder, **values):
     return window
 
 
-def setup_window(folder, phase, detail="", mode="cable"):
+def setup_window(folder, phase, detail="", mode="cable", **values):
     with mock.patch.object(QSystemTrayIcon, "show", lambda tray: None):  # nothing in the real notification area
         window = MainWindow(
             Session(lambda events: simulated.SimulatedPhone(events=events)),
-            settings(folder, mode=mode),
+            settings(folder, mode=mode, **values),
             Clipboard(),
             modes=lambda m: (None, None),  # only for the words that offer the other mode; never called
             tray=True,
@@ -132,6 +133,12 @@ def setup_window(folder, phase, detail="", mode="cable"):
     window.show()
     window._on_status(Status(phase, detail))
     pump(0.3)
+    # the waves at the same moment in every picture
+    background = window._setup.waves
+    background._timer.stop()
+    background._phase = waves.START_PHASE
+    background.update()
+    pump(0.1)
     return window
 
 
@@ -225,7 +232,8 @@ def main():
         dialog = airplay._settings_dialog
         settings_shot = grab(dialog)
         page = dialog._page
-        page.resize(page.width(), page.sizeHint().height())
+        tall = page.heightForWidth(page.width())  # rows that wrap are as tall as the width makes them
+        page.resize(page.width(), tall if tall > 0 else page.sizeHint().height())
         pump(0.2)
         save(grab(page), "settings")
         dialog.close()
@@ -238,9 +246,24 @@ def main():
         airplay.quit()
 
         cable = setup_window(folder, Phase.SEARCHING)
-        save(grab(cable), "cable")
+        cable_shot = save(grab(cable), "cable")
         cable.quit()
         pump(0.2)
+
+        # the waves in another colour set, and in the light theme
+        blue = setup_window(folder, Phase.SEARCHING, **{preferences.WAVES_COLOURS: waves.BLUE})
+        blue_shot = grab(blue)
+        blue.quit()
+        pump(0.2)
+        with mock.patch.object(theme, "apps_use_light_theme", return_value=True), mock.patch.object(
+            theme, "high_contrast_on", return_value=False
+        ):
+            light = setup_window(folder, Phase.SEARCHING, **{preferences.FOLLOW_WINDOWS: True})
+            light_shot = grab(light)
+            light.quit()
+            pump(0.2)
+        theme.choose(False)
+        save(side_by_side([cable_shot, blue_shot, light_shot], height=640), "waves")
 
         save(side_by_side([mirror, airplay_shot, settings_shot]), "overview")
 

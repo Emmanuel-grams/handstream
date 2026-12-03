@@ -864,19 +864,21 @@ class TrayTests(unittest.TestCase):
         self.assertTrue(self.window.isVisible())
 
     def test_settings_take_effect_at_once(self) -> None:
-        from PySide6.QtWidgets import QPushButton, QRadioButton
+        from PySide6.QtWidgets import QPushButton
 
         from handstream.ui.modes import airplay_password
 
         self.window.show_settings()
         dialog = self.window._settings_dialog
         self.until(lambda: dialog.isVisible())
-        quit_choice = next(b for b in dialog.findChildren(QRadioButton) if b.text() == "Quit Handstream")
-        quit_choice.click()
+        self.assertTrue(dialog.close_toggle.isChecked())
+        self.assertEqual(dialog.close_toggle.accessibleName(), "Keep running when the window is closed")
+        dialog.close_toggle.click()  # closing the window quits
         self.assertFalse(self.settings.value("close_to_tray", True, bool))
-        stay = next(b for b in dialog.findChildren(QRadioButton) if b.text() == "Keep the window open")
-        stay.click()
+        dialog.ended_toggle.click()  # the window stays open when mirroring stops
         self.assertFalse(self.settings.value("tray_when_mirroring_ends", True, bool))
+        dialog.close_toggle.click()
+        self.assertTrue(self.settings.value("close_to_tray", False, bool))
         old = airplay_password(self.settings)
         self.assertEqual(dialog.password_label.text(), old)
         next(b for b in dialog.findChildren(QPushButton) if b.text() == "New password").click()

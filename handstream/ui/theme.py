@@ -275,6 +275,22 @@ def choose(follow_windows: bool) -> Theme:
     return chosen
 
 
+def luminance(colour: str) -> float:
+    """WCAG's relative luminance of a colour, 0 (black) to 1 (white)."""
+    c = QColor(colour)
+
+    def channel(v: float) -> float:
+        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * channel(c.redF()) + 0.7152 * channel(c.greenF()) + 0.0722 * channel(c.blueF())
+
+
+def contrast_ratio(a: str, b: str) -> float:
+    """WCAG's contrast ratio of two colours, 1 to 21. Words need at least 4.5."""
+    la, lb = sorted((luminance(a), luminance(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
 def _faint(colour: str, alpha: float) -> str:
     c = QColor(colour)
     return f"rgba({c.red()}, {c.green()}, {c.blue()}, {alpha})"
@@ -317,31 +333,6 @@ QToolTip {{ background: {t.tip_bg}; color: {t.text}; border: 1px solid {t.tip_bo
 """
 
 
-def settings_style(t: Theme) -> str:
-    return f"""
-QDialog, QWidget#page {{ background: {t.panel}; }}
-QWidget {{ color: {t.text}; font-family: "Segoe UI"; font-size: 13px; }}
-QScrollArea {{ background: transparent; border: none; }}
-QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
-QScrollBar::handle:vertical {{ background: {t.scroll}; border-radius: 4px; min-height: 30px; margin: 0 2px; }}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
-QLabel#section {{ font-size: 15px; font-weight: 600; color: {t.strong}; }}
-QLabel#muted {{ color: {t.muted}; font-size: 12px; }}
-QLabel#password {{ font-family: "Cascadia Mono", Consolas; font-size: 24px; font-weight: 600; color: {t.strong}; }}
-QRadioButton, QCheckBox {{ spacing: 10px; padding: 3px 0; }}
-QPushButton {{ background: {t.accent}; color: {t.accent_text}; border: none; border-radius: 8px; padding: 10px 20px; font-weight: 600; }}
-QPushButton:hover {{ background: {t.accent_hover}; }}
-QPushButton:pressed {{ background: {t.accent_pressed}; }}
-QPushButton#secondary {{ background: {t.secondary_bg}; color: {t.text}; border: 1px solid {t.secondary_border}; padding: 7px 16px; font-weight: 400; }}
-QPushButton#secondary:hover {{ background: {t.secondary_hover}; border-color: {t.secondary_hover_border}; }}
-QPushButton#secondary:pressed {{ background: {t.pressed}; }}
-QPushButton:focus {{ outline: none; border: 1px solid {t.focus}; }}
-QPushButton#link {{ background: transparent; color: {t.link}; padding: 2px 0; font-weight: 400; border: none; }}
-QPushButton#link:hover {{ color: {t.link_hover}; text-decoration: underline; }}
-"""
-
-
 __all__ = [
     "CONTRAST_NAME",
     "DARK",
@@ -352,8 +343,9 @@ __all__ = [
     "apps_use_light_theme",
     "choose",
     "contrast",
+    "contrast_ratio",
     "high_contrast_on",
+    "luminance",
     "main_style",
     "pick",
-    "settings_style",
 ]

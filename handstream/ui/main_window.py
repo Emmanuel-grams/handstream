@@ -86,8 +86,10 @@ from .preferences import (
     close_to_tray,
     extra,
     tray_when_ended,
+    waves_style,
 )
 from .video_view import VideoView, is_controls_key
+from .waves import WavesBackground
 
 logger = logging.getLogger(__name__)
 
@@ -329,6 +331,8 @@ class SetupPage(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("body")
+        # Made first, so everything else is drawn over it.
+        self.waves = WavesBackground(self)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(40, 40, 40, 40)
         outer.addStretch(2)
@@ -357,6 +361,8 @@ class SetupPage(QWidget):
         row.addStretch(1)
         outer.addLayout(row)
         outer.addStretch(3)
+        self._box = box  # the waves fade out behind it
+        box.installEventFilter(self)
         # Made last, so it is last in the tab order: the window doesn't start with the focus on it.
         self._gear = QToolButton(self)
         self._gear.setFixedSize(36, 36)
@@ -382,7 +388,13 @@ class SetupPage(QWidget):
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
+        self.waves.setGeometry(self.rect())
         self._gear.move(self.width() - self._gear.width() - 12, 12)  # the top right corner, out of the way
+
+    def eventFilter(self, watched, event) -> bool:  # type: ignore[override]
+        if watched is self._box and event.type() in (QEvent.Type.Resize, QEvent.Type.Move):
+            self.waves.set_clear([self._box.geometry()])
+        return super().eventFilter(watched, event)
 
 
 class MainWindow(QMainWindow):
@@ -1269,8 +1281,8 @@ class MainWindow(QMainWindow):
         """While an edge is dragged, keep the picture the phone's exact shape: no bars around it."""
         if sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG":
             msg = ctypes.wintypes.MSG.from_address(int(message))
-            if msg.message in (WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED) and extra(self._settings, FOLLOW_WINDOWS):
-                self._theme_timer.start()
+            if msg.message in (WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED):
+                self._theme_timer.start()  # the theme, high contrast or animation effects may have changed
             size = self.view.upright_size()
             if (
                 msg.message == WM_SIZING
@@ -1528,7 +1540,7 @@ class MainWindow(QMainWindow):
         page = release_page(latest)
         self._set_update_status(
             f"Version {latest} is out; you have {__version__}. "
-            f'<a href="{page}" style="color: {self._theme.link}">Get it from GitHub</a>'
+            f'<a href="{page}">Get it from GitHub</a>'  # coloured by the settings, as their theme is
         )
         self._update_tray()
         if not asked and self._settings.value(UPDATE_TOLD, "") != latest:
@@ -1590,10 +1602,24 @@ class MainWindow(QMainWindow):
             button.update()
         if self._battery is not None:
             self._show_battery()
+        self._apply_waves()
 
     def _follow_windows(self) -> None:
+        """Windows changed its colours, contrast or animation effects (or may have, while hidden)."""
         if extra(self._settings, FOLLOW_WINDOWS) and theme.choose(True) != self._theme:
             self.apply_theme()
+        else:
+            self._apply_waves()
+
+    def _apply_waves(self) -> None:
+        """The connect page's background as chosen: plain with Windows' high contrast, still when
+        Windows' animation effects are off."""
+        from .intro import animations_on
+
+        style = waves_style(self._settings)
+        if style is not None and (self._theme.name == theme.CONTRAST_NAME or theme.high_contrast_on()):
+            style = None
+        self._setup.waves.set_style(style, self._theme, animations_on())
 
     # ---- the notification area ----------------------------------------------------------------------
 
@@ -1704,8 +1730,7 @@ class MainWindow(QMainWindow):
         """Show the window in front. Windows lets a program in the background show a window but not take
         the keyboard: a moment on top brings it to the front without taking it."""
         self._in_tray = False
-        if extra(self._settings, FOLLOW_WINDOWS):
-            self._follow_windows()  # Windows may have changed while the window was hidden
+        self._follow_windows()  # Windows may have changed while the window was hidden
         if self.isMinimized():
             self.showNormal()
         self.show()
@@ -1742,6 +1767,7 @@ class MainWindow(QMainWindow):
             )
             self._settings_dialog.extra_changed.connect(self._apply_extra)
             self._settings_dialog.check_now.connect(self.check_for_updates_now)
+            self._settings_dialog.waves_changed.connect(self._apply_waves)
             self._settings_dialog.set_theme(self._theme)
             self._settings_dialog.set_extra_note(HOTKEY, self._hotkey_note)
             self._settings_dialog.set_update_status(self._update_status)
