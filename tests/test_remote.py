@@ -69,6 +69,21 @@ class RemoteTests(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: self.streams)
         self.assertEqual(self.streams[-1], StreamInfo(1328, 2880, 60.0, 6_000_000))
 
+    async def test_battery_and_sound_come_across_when_asked_for(self) -> None:
+        from handstream.backends.base import BatteryLevel
+
+        levels: list = []
+        sounds: list = []
+        self.backend.events.battery = levels.append
+        self.backend.events.sound = lambda pcm, rate: sounds.append((pcm, rate))
+        await self.backend.set_battery_reports(True)
+        await self.until(lambda: levels)
+        self.assertEqual(levels, [BatteryLevel(42, charging=True)])
+        await self.backend.set_sound_tap(True)
+        await self.until(lambda: len(sounds) == 3)
+        self.assertEqual([pcm[0] for pcm, _ in sounds], [0, 1, 2])  # in order
+        self.assertEqual({(len(pcm), rate) for pcm, rate in sounds}, {(1920, 48000)})
+
     async def test_calls_return_results_and_errors(self) -> None:
         image = await self.backend.capture()
         self.assertEqual(len(image), 10_240_000)

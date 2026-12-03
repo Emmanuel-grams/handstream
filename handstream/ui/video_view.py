@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
@@ -18,6 +18,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QOpenGLFunctions,
     QPainter,
+    QPen,
     QSurfaceFormat,
     QVector2D,
     QWheelEvent,
@@ -40,12 +41,14 @@ from ..core.decoder import VideoFrame
 from ..core.geometry import Viewport
 from ..core.refine import TILE
 from ..core.session import Exact, Quality, Session
+from . import theme
 from .gestures import PinchGesture, ScrollGesture
 
 logger = logging.getLogger(__name__)
 
-BACKGROUND = (0.055, 0.059, 0.071)
 FULL_SCREEN_BACKGROUND = (0.0, 0.0, 0.0)  # pure black around the picture in full screen
+_TAP_RADIUS = 22.0  # a fingertip, in window pixels
+_TAP_FADE = 0.35  # seconds a lifted finger takes to fade
 
 _TRIANGLE = """#version 330 core
 out vec2 uv;
@@ -282,16 +285,27 @@ class VideoView(QOpenGLWidget):
         self._selection: Optional[Selection] = None
         self._select_on_arrival: Optional[QPointF] = None
         self._toast = ""
+        self._toast_action: Optional[Callable[[], None]] = None  # what a click on the message does
+        self._toast_action_text = ""
+        self._toast_box = QRectF()
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._clear_toast)
+        self._theme = theme.DARK
+        self._recording = ""  # while recording: how long, shown in the top left corner
+        # Show taps: where the phone is being touched, as panel points; a lifted finger fades out.
+        self.show_taps = False
+        self._taps: dict[int, tuple[float, float, Optional[float]]] = {}  # id -> x, y, when lifted
+        self._tap_timer = QTimer(self)
+        self._tap_timer.setInterval(16)
+        self._tap_timer.timeout.connect(self._fade_taps)
         self._press_timer = QTimer(self)
         self._press_timer.setSingleShot(True)
         self._press_timer.setInterval(650)
         self._press_timer.timeout.connect(self._end_long_press)
         self._long_press: Optional[tuple[float, float]] = None
-        self._scroll = ScrollGesture(session.touch, self)
-        self._pinch = PinchGesture(session.touch, self)
+        self._scroll = ScrollGesture(self._touch, self)
+        self._pinch = PinchGesture(self._touch, self)
 
     # ---- picture ----------------------------------------------------------------------------
 
@@ -358,7 +372,7 @@ class VideoView(QOpenGLWidget):
             self._paint_picture()
         except Exception:
             logger.exception("drawing failed")
-        if self._selection is None and not self._toast:
+        if self._selection is None and not self._toast and not self._taps and not self._recording:
             return
         # Hand QPainter a clean context: it shares this one, and assumes these.
         gl = self._gl
@@ -479,7 +493,17 @@ class VideoView(QOpenGLWidget):
         self._vao.release()
 
     def background(self) -> tuple[float, float, float]:
-        return FULL_SCREEN_BACKGROUND if self.window().isFullScreen() else BACKGROUND
+        return FULL_SCREEN_BACKGROUND if self.window().isFullScreen() else self._theme.video_background
+
+    def set_theme(self, t: theme.Theme) -> None:
+        self._theme = t
+        self.update()
+
+    def set_recording(self, text: str) -> None:
+        """While recording, how long it has been ("0:42"); empty when not recording."""
+        if text != self._recording:
+            self._recording = text
+            self.update()
 
     def _clear(self, gl: QOpenGLFunctions, width: int, height: int) -> None:
         gl.glViewport(0, 0, width, height)
@@ -488,31 +512,125 @@ class VideoView(QOpenGLWidget):
 
     # ---- overlay ------------------------------------------------------------------------------
 
-    def toast(self, message: str) -> None:
+    def toast(self, message: str, action: Optional[Callable[[], None]] = None, action_text: str = "") -> None:
+        """A short message at the bottom. With an action, it says what a click does, and stays longer."""
         self._toast = message
-        self._toast_timer.start(2600)
+        self._toast_action, self._toast_action_text = action, action_text if action is not None else ""
+        self._toast_timer.start(5000 if action is not None else 2600)
         self.update()
 
     def _clear_toast(self) -> None:
         self._toast = ""
+        self._toast_action, self._toast_action_text = None, ""
+        self._toast_box = QRectF()
+        if self.cursor().shape() == Qt.CursorShape.PointingHandCursor:
+            self.unsetCursor()
         self.update()
+
+    def _on_toast(self, position: QPointF) -> bool:
+        return self._toast_action is not None and self._toast_box.contains(position)
 
     def _paint_overlay(self, p: QPainter) -> None:
         if self._selection is not None:
             self._paint_selection(p, self._selection)
+        if self._taps:
+            self._paint_taps(p)
+        if self._recording:
+            self._paint_recording(p)
         if self._toast:
+            t = self._theme
             font = QFont("Segoe UI")
             font.setPixelSize(13)
             p.setFont(font)
             metrics = QFontMetricsF(font)
-            text = metrics.elidedText(self._toast, Qt.TextElideMode.ElideRight, self.width() - 60)
-            w = metrics.horizontalAdvance(text) + 32
+            action = f"   {self._toast_action_text}" if self._toast_action_text else ""
+            room = self.width() - 60 - metrics.horizontalAdvance(action)
+            text = metrics.elidedText(self._toast, Qt.TextElideMode.ElideMiddle, max(40.0, room))
+            w = metrics.horizontalAdvance(text + action) + 32
             box = QRectF((self.width() - w) / 2, self.height() - 64, w, 36)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(20, 22, 28, 235))
-            p.drawRoundedRect(box, 18, 18)
-            p.setPen(QColor("#f2f3f5"))
-            p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+            self._toast_box = box
+            background = QColor(t.tip_bg)
+            background.setAlpha(240)
+            p.setPen(QPen(QColor(t.tip_border), 1))
+            p.setBrush(background)
+            p.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), 18, 18)
+            inside = box.adjusted(16, 0, -16, 0)
+            p.setPen(QColor(t.text))
+            p.drawText(inside, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+            if action:
+                p.setPen(QColor(t.link))
+                p.drawText(inside, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, action.strip())
+
+    def _paint_recording(self, p: QPainter) -> None:
+        """A red dot and the time, in the top left corner. On this PC only: not in the recording."""
+        t = self._theme
+        font = QFont("Segoe UI")
+        font.setPixelSize(12)
+        font.setWeight(QFont.Weight.DemiBold)
+        metrics = QFontMetricsF(font)
+        box = QRectF(10, 10, metrics.horizontalAdvance(self._recording) + 34, 24)
+        background = QColor(t.tip_bg)
+        background.setAlpha(230)
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(t.tip_border), 1))
+        p.setBrush(background)
+        p.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(t.record))
+        p.drawEllipse(QPointF(box.left() + 13, box.center().y()), 4.5, 4.5)
+        p.setFont(font)
+        p.setPen(QColor(t.text))
+        p.drawText(box.adjusted(24, 0, -10, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._recording)
+        p.restore()
+
+    # ---- show taps ----
+
+    def _touch(self, contacts: list[Contact]) -> None:
+        """Every touch goes to the phone through here, so show taps sees taps, drags, swipes and pinches."""
+        if self.show_taps:
+            now = time.monotonic()
+            for c in contacts:
+                self._taps[c.identity] = (c.x, c.y, None if c.touching else now)
+            if not self._tap_timer.isActive():
+                self._tap_timer.start()
+            self.update()
+        self._session.touch(contacts)
+
+    def _fade_taps(self) -> None:
+        now = time.monotonic()
+        for identity, (_x, _y, lifted) in list(self._taps.items()):
+            if lifted is not None and now - lifted >= _TAP_FADE:
+                del self._taps[identity]
+        if not self._taps or all(lifted is None for *_, lifted in self._taps.values()):
+            self._tap_timer.stop()
+        self.update()
+
+    def clear_taps(self) -> None:
+        self._taps.clear()
+        self._tap_timer.stop()
+        self.update()
+
+    def _paint_taps(self, p: QPainter) -> None:
+        view = self.viewport()
+        if view is None:
+            return
+        ratio = self.devicePixelRatio()
+        now = time.monotonic()
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for x, y, lifted in self._taps.values():
+            px, py = view.from_panel(x, y)
+            centre = QPointF(px / ratio, py / ratio)
+            strength = 1.0 if lifted is None else max(0.0, 1.0 - (now - lifted) / _TAP_FADE)
+            radius = _TAP_RADIUS * (1.0 if lifted is None else 1.0 + 0.25 * (1.0 - strength))
+            # A light ring and a dark ring, so it shows on any picture.
+            p.setBrush(QColor(255, 255, 255, round(70 * strength)))
+            p.setPen(QPen(QColor(0, 0, 0, round(90 * strength)), 4))
+            p.drawEllipse(centre, radius, radius)
+            p.setPen(QPen(QColor(255, 255, 255, round(230 * strength)), 2))
+            p.drawEllipse(centre, radius, radius)
+        p.restore()
 
     def _paint_selection(self, p: QPainter, selection: Selection) -> None:
         view = self.viewport()
@@ -610,6 +728,12 @@ class VideoView(QOpenGLWidget):
         self.setFocus()
         self._cursor = event.position()
         button = event.button()
+        if button == Qt.MouseButton.LeftButton and self._on_toast(event.position()):
+            action = self._toast_action
+            self._clear_toast()
+            if action is not None:
+                action()
+            return
         if self._selection is not None:
             if button == Qt.MouseButton.LeftButton:
                 self._selection.anchor = None
@@ -632,11 +756,11 @@ class VideoView(QOpenGLWidget):
             self._scroll.cancel()
             self._pinch.cancel()
             self._dragging = 0
-            self._session.touch([Contact(0, *point)])
+            self._touch([Contact(0, *point)])
         elif button == Qt.MouseButton.RightButton and self._long_press is None:
             self._scroll.cancel()
             self._long_press = point
-            self._session.touch([Contact(0, *point)])
+            self._touch([Contact(0, *point)])
             self._press_timer.start()
         elif button == Qt.MouseButton.MiddleButton:
             self._session.button(Button.HOME)
@@ -690,16 +814,22 @@ class VideoView(QOpenGLWidget):
     def _end_long_press(self) -> None:
         point, self._long_press = self._long_press, None
         if point is not None:
-            self._session.touch([Contact(0, *point, touching=False)])
+            self._touch([Contact(0, *point, touching=False)])
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         self._cursor = event.position()
+        if not event.buttons():
+            on_toast = self._on_toast(event.position())
+            if on_toast:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            elif self.cursor().shape() == Qt.CursorShape.PointingHandCursor:
+                self.unsetCursor()
         if self.frameless and not self.touch_to_phone and not event.buttons() and self._selection is None:
             self._show_grip(event.position())
         if self._dragging == 0:
             point = self._panel_point(event.position(), must_hit=False)
             if point is not None:
-                self._session.touch([Contact(0, *point)])
+                self._touch([Contact(0, *point)])
         elif self._dragging == -1 and self._selection is not None:
             self._selection.drag_to(self._selection_point(event.position()))
         if self.actual_pixels or self._selection is not None:
@@ -712,7 +842,7 @@ class VideoView(QOpenGLWidget):
         if dragging == 0:
             point = self._panel_point(event.position(), must_hit=False)
             if point is not None:
-                self._session.touch([Contact(0, *point, touching=False)])
+                self._touch([Contact(0, *point, touching=False)])
         elif dragging == -1:
             self._finish_selection()
 
@@ -825,7 +955,7 @@ class VideoView(QOpenGLWidget):
             point = self._panel_point(self._cursor, must_hit=False)
             self._dragging = None
             if point is not None:
-                self._session.touch([Contact(0, *point, touching=False)])
+                self._touch([Contact(0, *point, touching=False)])
 
     def cleanup(self) -> None:
         self.makeCurrent()

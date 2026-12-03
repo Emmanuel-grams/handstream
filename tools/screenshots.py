@@ -5,7 +5,8 @@ r"""Takes the README's pictures with the simulated iPhone, in settings of their 
     docs/text.png         words on the phone's screen highlighted to copy
     docs/airplay.png      waiting for AirPlay, with the password
     docs/cable.png        the first step over the cable
-    docs/settings.png     the settings
+    docs/settings.png     the settings, all of them
+    docs/extras.png       some extras on: the battery, a recording, a tap shown; and the light theme
     docs/tray.png         the menu in the notification area
     docs/intro.png        the intro
     docs/overview.png     three of them side by side, for the top of the README
@@ -27,6 +28,7 @@ sys.path.insert(0, str(ROOT))
 
 from PySide6.QtCore import QPoint, QRect, QSettings, QSize, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QSurfaceFormat  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon  # noqa: E402
 
 from handstream.ui.video_view import default_surface_format  # noqa: E402
@@ -40,6 +42,8 @@ from handstream.backends.base import Phase, Status  # noqa: E402
 from handstream.core import passwords  # noqa: E402
 from handstream.core.session import Session  # noqa: E402
 from handstream.ui import intro as intro_module  # noqa: E402
+from handstream.ui import main_window as main_window_module  # noqa: E402
+from handstream.ui import preferences, theme  # noqa: E402
 from handstream.ui.main_window import MainWindow  # noqa: E402
 
 DOCS, ASSETS = ROOT / "docs", ROOT / "assets"
@@ -131,6 +135,22 @@ def setup_window(folder, phase, detail="", mode="cable"):
     return window
 
 
+def with_overlay(window):
+    """The window's picture leaves out what the view draws over the phone; its own picture has it."""
+    shot = grab(window)
+    painter = QPainter(shot)
+    painter.drawImage(window.view.mapTo(window, QPoint(0, 0)), window.view.grabFramebuffer())
+    painter.end()
+    return shot
+
+
+def folders(folder):
+    """Videos and Pictures in the pictures' own folder, never the user's."""
+    paths = mock.Mock()
+    paths.writableLocation.return_value = folder
+    return paths
+
+
 def rounded(image, radius=10):
     out = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
     out.fill(Qt.GlobalColor.transparent)
@@ -181,12 +201,7 @@ def main():
         selection.chosen = selection.words[first : last + 1]
         window.view.update()
         pump(0.3)
-        # The window's picture leaves out what the view draws over the phone; its own picture has it.
-        shot = grab(window)
-        painter = QPainter(shot)
-        painter.drawImage(window.view.mapTo(window, QPoint(0, 0)), window.view.grabFramebuffer())
-        painter.end()
-        save(shot, "text")
+        save(with_overlay(window), "text")
         window.view.cancel_selection()
         window.quit()
         pump(0.2)
@@ -204,11 +219,16 @@ def main():
         save(grab(with_intro), "intro")
         with_intro.finish()
 
-        # the settings
+        # the settings: what shows when they open, and the whole page, extras and all
         airplay.show_settings()
         pump(0.4)
-        settings_shot = save(grab(airplay._settings_dialog), "settings")
-        airplay._settings_dialog.close()
+        dialog = airplay._settings_dialog
+        settings_shot = grab(dialog)
+        page = dialog._page
+        page.resize(page.width(), page.sizeHint().height())
+        pump(0.2)
+        save(grab(page), "settings")
+        dialog.close()
 
         # the menu in the notification area, as it is with AirPlay waiting
         airplay._update_tray()
@@ -223,6 +243,40 @@ def main():
         pump(0.2)
 
         save(side_by_side([mirror, airplay_shot, settings_shot]), "overview")
+
+        # the extras: the battery, a recording under way and a tap shown, in the dark; then the light theme
+        on = {preferences.BATTERY: True, preferences.RECORDING: True, preferences.SHOW_TAPS: True}
+        with mock.patch.object(main_window_module, "QStandardPaths", folders(folder)):
+            extras = streaming_window(folder, **on)
+            until(lambda: extras._battery_text.text().endswith("%"))
+            extras._toggle_recording()
+            pump(3.2)  # a real recording, a few seconds in
+            view = extras.view
+            x, y = view.viewport().from_panel(0.5, 0.42)
+            ratio = view.devicePixelRatio()
+            QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=QPoint(round(x / ratio), round(y / ratio)))
+            view._toast = ""
+            view.update()
+            pump(0.15)
+            dark_shot = with_overlay(extras)
+            QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=QPoint(round(x / ratio), round(y / ratio)))
+            extras._toggle_recording()
+            until(lambda: not extras._session.recording)
+            extras.quit()
+            pump(0.3)
+        with mock.patch.object(theme, "apps_use_light_theme", return_value=True), mock.patch.object(
+            theme, "high_contrast_on", return_value=False
+        ):
+            light = streaming_window(folder, **{preferences.FOLLOW_WINDOWS: True, preferences.BATTERY: True})
+            until(lambda: light._battery_text.text().endswith("%"))
+            light.view._toast = ""
+            light.view.update()
+            pump(0.3)
+            light_shot = with_overlay(light)
+            light.quit()
+            pump(0.2)
+        theme.choose(False)
+        save(side_by_side([dark_shot, light_shot], height=700), "extras")
 
     # the icon beside the README's title
     ASSETS.mkdir(exist_ok=True)

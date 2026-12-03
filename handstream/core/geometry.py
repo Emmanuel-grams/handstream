@@ -66,3 +66,8 @@ class Viewport:
 
     def to_panel(self, px: float, py: float) -> tuple[float, float]:
         return upright_to_panel(*self.to_upright(px, py), self.rotation)
+
+    def from_panel(self, x: float, y: float) -> tuple[float, float]:
+        """Where a point of the panel (0..1) is in the window."""
+        u, v = panel_to_upright(x, y, self.rotation)
+        return self.x + u * self.width, self.y + v * self.height

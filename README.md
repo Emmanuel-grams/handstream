@@ -14,6 +14,7 @@
   <a href="#three-ways-to-connect">Three ways to connect</a> ·
   <a href="#in-the-notification-area">In the notification area</a> ·
   <a href="#copying-from-the-phone">Copying from the phone</a> ·
+  <a href="#extras">Extras</a> ·
   <a href="#safety">Safety</a>
 </p>
 
@@ -96,7 +97,7 @@ Close the window and Handstream keeps running in the notification area, ready fo
 ## Settings
 
 <p align="center">
-  <img src="docs/settings.png" width="480" alt="The settings: what closing does, what happens when mirroring stops, the AirPlay password, the intro, starting with Windows">
+  <img src="docs/settings.png" width="480" alt="The settings: what closing does, what happens when mirroring stops, the AirPlay password, the intro, starting with Windows, and the extras">
 </p>
 
 The gear on the setup page, the gear at the bottom of the rail, or **Settings…** in the notification
@@ -112,10 +113,45 @@ area. Every choice takes effect at once.
   and it steps aside the moment the phone's picture arrives. With Windows' animation effects off, it
   doesn't play.
 - **Start with Windows, in the notification area** (off by default).
+- **Extras:** seven more things Handstream can do, each off until you turn it on, except telling you
+  about a new version. They are described [below](#extras).
 
 <p align="center">
   <img src="docs/intro.png" width="320" alt="The intro: Handstream's icon and name">
 </p>
+
+## Extras
+
+<p align="center">
+  <img src="docs/extras.png" width="620" alt="Two windows. On the left, dark: a recording under way, its time at the top left, a circle where the phone is being touched, the red record button on the rail, and the phone's battery at 76% below. On the right, the same window in the light theme">
+  <br><sub>Recording, a tap shown and the battery, in the dark; and the light theme, following Windows.</sub>
+</p>
+
+In the settings, under **Extras**. Each one is off until you turn it on, except the last.
+
+- **Record the screen.** A record button joins the controls, with Alt+V to start and stop. The
+  recording is the phone's own video, saved as it arrives without being compressed again, with its
+  sound, as an MP4 in `Videos\Handstream`. It takes almost no processor time. While it records, the time
+  shows at the top left of the picture and the button is red. When the phone turns, the recording
+  goes on in a new file ("name (2).mp4"), so each file plays the right way up. It records the live video,
+  so the pixel-exact stills Handstream shows while the screen is still are not in it, and neither is
+  anything drawn on this PC. It needs live video, so it is not offered on iOS 17.4 to 26. Over the
+  cable the video is HEVC: Windows' Media Player and most players play it; QuickTime on a Mac may not.
+- **Copy screenshots to the clipboard as well.** Alt+S still saves them to `Pictures\Handstream`, and a
+  click on the message that says so opens the folder.
+- **Show where you click on the phone's screen.** A circle follows each click, drag, swipe and pinch,
+  for anyone watching your screen or a recording of it. It is drawn on this PC only.
+- **Show the phone's battery**, below the phone and in the notification area's tip, with one warning
+  when it falls to 20% (and again if it runs low after charging). Over the cable and Wi-Fi, checked
+  once a minute; AirPlay doesn't tell.
+- **Show or hide Handstream with Ctrl+Alt+H from any app.** If another app already has those keys, the
+  settings say so.
+- **Follow Windows:** light or dark as Windows' app mode is, and Windows' contrast themes. When it's
+  off, Handstream stays dark.
+- **Tell me when there is a new version** (on). Once a day the installed app asks GitHub for the newest
+  version's number (see [Safety](#safety)). A new version is announced once, in a message, and stays
+  in the settings and in the notification area's menu, with a link to its page. **Check now** asks at
+  once. Nothing is downloaded or installed: that stays your choice.
 
 ## What "lossless" means here
 
@@ -152,14 +188,18 @@ On screen, colors are converted from the phone's wide-color space to your monito
 | Ctrl+V | Sends this PC's clipboard to the phone and pastes it |
 | Middle click, Alt+H | Home |
 | Alt+A / Alt+L / Alt+R | App switcher / lock or wake / rotate |
+| Alt+S / Alt+V | Save a screenshot / start or stop recording (an [extra](#extras)) |
+| Ctrl+Alt+H, from any app | Show or hide Handstream (an [extra](#extras)) |
 | F11, Esc; double click over AirPlay | Full screen, leave full screen |
 | Esc (in a window); H too over AirPlay | Hide or show Handstream's controls (H types on the phone in the cable modes) |
 
 The buttons on the right are in two parts. At the top is what acts on the phone: Home, app switcher,
-lock; volume and rotate; highlight text, paste, screenshot. At the bottom is how the window and
+lock; volume and rotate; highlight text, paste, screenshot, and record when that extra is on. At the
+bottom is how the window and
 Handstream behave: actual pixels (1:1), full screen, hide the controls, keep on top; then sound on
 this PC, copy from the phone, Wi-Fi, the AirPlay delay, cable or AirPlay, About, and the settings. A
-button that is on has a blue tint. Over AirPlay, only the buttons that work there are shown.
+button that is on has a blue tint; the record button turns red while it records. Over AirPlay, only
+the buttons that work there are shown.
 
 With the controls hidden the window has no frame or title bar: just the phone's screen. Drag it to
 move it (Ctrl+drag in the cable modes, where a drag is a swipe on the phone) and drag its edges to
@@ -198,8 +238,16 @@ through.
   6000/6001/7011, mDNS). Only someone with the password can mirror to it. The password is made on each
   PC with Python's `secrets`; earlier ones are kept only as fingerprints, to tell a repeat, and the
   PC's own ID is never stored.
-- **Nothing is sent anywhere**, with one exception that you approve first: installing Apple's developer
-  image downloads it from GitHub and asks Apple to approve it for your phone.
+- **Nothing is sent anywhere, with two exceptions.** Installing Apple's developer image, which you
+  approve first, downloads it from GitHub and asks Apple to approve it for your phone. And unless you
+  turn it off, the installed app asks GitHub once a day for the newest version's number: one request
+  for headers only (`HEAD`) to `github.com/Emmanuel-grams/handstream/releases/latest`, whose answer
+  points to the newest release. It says only `Handstream/<version>` about itself, sends nothing about
+  the PC or the phone, follows nothing and downloads nothing. GitHub sees the PC's internet address, as
+  any website does. A copy run from its source code never asks by itself.
+- **Recordings and screenshots stay on this PC**, in `Videos\Handstream` and `Pictures\Handstream`.
+- **Ctrl+Alt+H (an extra) is Windows' own shortcut service:** Windows tells Handstream when those keys
+  are pressed. Nothing watches the keyboard.
 - **The PC's clipboard goes to the phone only when you paste.** Copies on the phone do come to the PC
   automatically while that switch is on, including anything sensitive you copy.
 - **Not logged:** screen contents, keystrokes, clipboard, the password. The log is

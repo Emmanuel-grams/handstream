@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Sequence
 
 from handstream.backends.base import (
+    BatteryLevel,
     Button,
     Capability,
     ClipboardContent,
@@ -78,3 +79,11 @@ class FakeRemotePhone(PhoneBackend):
 
     async def set_clipboard(self, content: ClipboardContent) -> None:
         self.events.notice(f"clipboard {len(content.text or '')}")
+
+    async def set_battery_reports(self, enabled: bool) -> None:
+        self.events.battery(BatteryLevel(42, charging=True) if enabled else None)
+
+    async def set_sound_tap(self, enabled: bool) -> None:
+        if enabled:
+            for i in range(3):
+                self.events.sound(bytes([i]) * 1920, 48000)  # 10 ms of 48 kHz stereo each

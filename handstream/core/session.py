@@ -11,6 +11,7 @@ import time
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Coroutine, Optional, Sequence
 
 import numpy as np
@@ -19,6 +20,7 @@ from PySide6.QtGui import QImage
 
 from ..backends.base import (
     BackendEvents,
+    BatteryLevel,
     Button,
     Capability,
     ClipboardContent,
@@ -34,6 +36,7 @@ from .decoder import HevcDecoder, VideoFrame
 from . import diagnose
 from . import exact as exact_pixels
 from .perf import perf
+from .recorder import Recorder
 from .refine import WHOLE_FRAME, Rect, RefineTracker, RefineView, picture_rect
 
 logger = logging.getLogger(__name__)
@@ -96,6 +99,12 @@ def frame_as_exact(frame: VideoFrame) -> Exact:
     return Exact(image, bytes(buffer.data()), WHOLE_FRAME, time.monotonic(), rgba)
 
 
+# While recording can be asked for, the video since its last keyframe is kept, so a recording can start
+# at once. Beyond this much it is dropped, and a recording waits for the next keyframe.
+_RECENT_BYTES = 48 * 1024 * 1024
+_PRE_ROLL = 1.0  # seconds of what came before the record button that a recording keeps; older is skipped through
+
+
 # Where the picture sits in the video, learned from exact captures: (video w, h, exact w, h) -> rect.
 _placements: dict[tuple[int, int, int, int], Rect] = {}
 
@@ -130,6 +139,9 @@ class Session(QObject):
     clipboard_received = Signal(object)  # ClipboardContent
     notice = Signal(str)
     stats_changed = Signal(object)  # Stats
+    battery_changed = Signal(object)  # Optional[BatteryLevel]
+    recording_finished = Signal(object)  # list[Path]: every file it wrote
+    recording_failed = Signal(str)
 
     def __init__(
         self,
@@ -160,7 +172,13 @@ class Session(QObject):
         self._unit_sizes: deque[tuple[float, int]] = deque(maxlen=600)
         self._exact_times: deque[float] = deque(maxlen=120)
         self._audio = True  # play the phone's sound on this PC
+        self._battery_reports = False
         self._capture_failures = 0
+        self._codec = "hevc"
+        self._recorder: Optional[Recorder] = None
+        self._keep_recent = False  # keep the video since its last keyframe, for recording
+        self._recent: list[tuple[bytes, bool, float]] = []
+        self._recent_bytes = 0
         self.phone_info: Optional[PhoneInfo] = None
         self.stream_info: Optional[StreamInfo] = None
 
@@ -194,6 +212,7 @@ class Session(QObject):
         self._ready.wait(10)
 
     def stop(self) -> None:
+        self.stop_recording(wait=True)
         loop, task = self._loop, self._task
         if loop is not None and task is not None and not loop.is_closed():
             loop.call_soon_threadsafe(task.cancel)
@@ -235,6 +254,8 @@ class Session(QObject):
                 clipboard=self.clipboard_received.emit,
                 notice=self.notice.emit,
                 stream_info=self._on_stream_info,
+                sound=self._on_sound,
+                battery=self.battery_changed.emit,
             )
         )
         self._backend = backend
@@ -263,6 +284,10 @@ class Session(QObject):
         self.connected.emit(info)
         if not self._audio:
             self.set_audio(False)  # a new connection starts with sound on
+        if self._battery_reports:
+            self.set_battery_reports(True)  # and reports nothing until asked
+        if self._recorder is not None:
+            self._submit(lambda b: b.set_sound_tap(True), quiet=True)
 
     def _on_stream_info(self, info: StreamInfo) -> None:
         self.stream_info = info
@@ -277,20 +302,55 @@ class Session(QObject):
         return placement(frame, self.screen_size)
 
     def _on_unit(self, data: bytes, is_key: bool) -> None:
-        self._unit_sizes.append((time.monotonic(), len(data)))
+        now = time.monotonic()
+        self._unit_sizes.append((now, len(data)))
         if self._decoder is not None:
             self._decoder.feed(data, is_key)
+        with self._lock:
+            if self._recorder is not None:
+                self._recorder.video(data, is_key, now)
+            if self._keep_recent:
+                self._remember(data, is_key, now)
+
+    def _remember(self, data: bytes, is_key: bool, when: float) -> None:
+        if is_key:
+            self._recent.clear()
+            self._recent_bytes = 0
+        elif not self._recent:
+            return  # nothing to build on until a keyframe
+        self._recent.append((data, is_key, when))
+        self._recent_bytes += len(data)
+        if self._recent_bytes > _RECENT_BYTES:
+            self._recent.clear()
+            self._recent_bytes = 0
+
+    def _on_sound(self, pcm: bytes, rate: int) -> None:
+        recorder = self._recorder
+        if recorder is not None:
+            recorder.sound(pcm, rate)
 
     def _on_stream_reset(self, codec: str = "hevc") -> None:
         if self._decoder is not None:
             self._decoder.reset(codec)
         self.tracker.reset()
+        with self._lock:
+            self._codec = codec
+            self._recent.clear()
+            self._recent_bytes = 0
+            if self._recorder is not None:
+                self._recorder.new_part(codec, self._rotation)
 
     def _on_rotation(self, degrees: int) -> None:
         degrees %= 360
         if degrees != self._rotation:
             self._rotation = degrees
             self._restart_refinement()
+            with self._lock:
+                recorder = self._recorder
+                if recorder is not None:
+                    recorder.new_part(self._codec, degrees)  # a file is shown one way up: the next one
+            if recorder is not None:
+                self.request_keyframe()
         self.rotation_changed.emit(degrees)
 
     def _restart_refinement(self) -> None:
@@ -473,6 +533,66 @@ class Session(QObject):
     def set_audio(self, enabled: bool) -> None:
         self._audio = enabled
         self._submit(lambda b: b.set_audio(enabled), quiet=True)
+
+    def set_battery_reports(self, enabled: bool) -> None:
+        self._battery_reports = enabled
+        self._submit(lambda b: b.set_battery_reports(enabled), quiet=True)
+
+    def request_keyframe(self) -> None:
+        loop, backend = self._loop, self._backend
+        if loop is not None and backend is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(backend.request_keyframe)
+
+    # ---- recording ----
+
+    def keep_recent_video(self, on: bool) -> None:
+        """Keep the video since its last keyframe, so a recording can start at once (the record button shows)."""
+        with self._lock:
+            self._keep_recent = on
+            if not on:
+                self._recent.clear()
+                self._recent_bytes = 0
+
+    @property
+    def recording(self) -> bool:
+        return self._recorder is not None
+
+    @property
+    def recording_seconds(self) -> float:
+        recorder = self._recorder
+        return recorder.seconds if recorder is not None else 0.0
+
+    def start_recording(self, path: Path) -> None:
+        """Record the stream and the sound to ``path``, and to "name (2)" and on when the phone turns."""
+        if self._recorder is not None:
+            return
+        now = time.monotonic()
+        recorder = Recorder(path, self._codec, self._rotation, self.recording_failed.emit)
+        with self._lock:
+            # What came since the last keyframe goes first, so the file starts with the picture as it is.
+            # Anything older than a moment is skipped through in a few milliseconds.
+            recent = self._recent
+            for i, (data, key, when) in enumerate(recent):
+                recorder.video(data, key, max(when, now - _PRE_ROLL - (len(recent) - i) / 1000))
+            self._recorder = recorder
+        self._submit(lambda b: b.set_sound_tap(True), quiet=True)
+        self.request_keyframe()  # a fresh start, where the phone can give one
+
+    def stop_recording(self, wait: bool = False) -> None:
+        """Finish the file; ``recording_finished`` says where it is, once it is written."""
+        with self._lock:
+            recorder, self._recorder = self._recorder, None
+        if recorder is None:
+            return
+        self._submit(lambda b: b.set_sound_tap(False), quiet=True)
+
+        def finish() -> None:
+            self.recording_finished.emit(recorder.close())
+
+        if wait:
+            finish()
+        else:
+            threading.Thread(target=finish, name="recording-finish", daemon=True).start()
 
     def set_wireless(self, enabled: bool) -> None:
         """Also connect over Wi-Fi when the cable is out; for the capture connection too."""

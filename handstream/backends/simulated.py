@@ -23,7 +23,18 @@ from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPen, QTransform
 
 from ..core import rtp
-from .base import Button, Capability, ClipboardContent, Contact, Phase, PhoneBackend, PhoneInfo, Status, StreamInfo
+from .base import (
+    BatteryLevel,
+    Button,
+    Capability,
+    ClipboardContent,
+    Contact,
+    Phase,
+    PhoneBackend,
+    PhoneInfo,
+    Status,
+    StreamInfo,
+)
 from .models import marketing_name
 
 WIDTH, HEIGHT = 1179, 2556  # iPhone 15
@@ -54,6 +65,9 @@ PLAY_BUTTON = QRectF(80, 2180, 490, 150)
 COPY_BUTTON = QRectF(610, 2180, 490, 150)
 TEXT_FIELD = QRectF(80, 2000, 1020, 130)
 
+SOUND_RATE = 48000
+_SOUND_STEP = 0.02  # seconds of sound in each piece handed on
+
 _HID_TO_CHAR = {0x04 + i: chr(ord("a") + i) for i in range(26)}
 _HID_TO_CHAR |= {0x1E + i: "1234567890"[i] for i in range(10)}
 _HID_TO_CHAR |= {0x2C: " ", 0x2D: "-", 0x36: ",", 0x37: "."}
@@ -76,6 +90,9 @@ class SimulatedPhone(PhoneBackend):
     scroll: float = 0.0
     playing: bool = False
     rotation: int = 0
+    battery: BatteryLevel = BatteryLevel(76)
+    battery_reports: bool = False
+    sound_tap: bool = False
     stats: rtp.RtpStats = field(default_factory=rtp.RtpStats)
 
     def __post_init__(self) -> None:
@@ -111,10 +128,13 @@ class SimulatedPhone(PhoneBackend):
         self.events.stream_info(StreamInfo(CODED_WIDTH, CODED_HEIGHT, float(self.fps), self.bit_rate))
         self.events.stream_reset()
         self.events.status(Status(Phase.STREAMING))
+        if self.battery_reports:
+            self.events.battery(self.battery)
         encoder = self._make_encoder()
         loop = asyncio.get_running_loop()
         held: Optional[bytes] = None
         index = 0
+        sound = asyncio.create_task(self._sound_loop())
         try:
             while True:
                 tick = loop.time()
@@ -144,7 +164,24 @@ class SimulatedPhone(PhoneBackend):
             self.events.status(Status(Phase.CLOSED))
             raise
         finally:
+            sound.cancel()
             self._executor.shutdown(wait=True)
+
+    async def _sound_loop(self) -> None:
+        """While tapped: silence, or a soft tone while the demo's animation plays."""
+        step = round(SOUND_RATE * _SOUND_STEP)
+        played = 0
+        while True:
+            await asyncio.sleep(_SOUND_STEP)
+            if not self.sound_tap:
+                continue
+            if self.playing:
+                t = (np.arange(step) + played) / SOUND_RATE
+                mono = (np.sin(2 * np.pi * 330 * t) * 2000).astype("<i2")
+            else:
+                mono = np.zeros(step, "<i2")
+            played += step
+            self.events.sound(np.repeat(mono, 2).tobytes(), SOUND_RATE)
 
     # ---- encoding -----------------------------------------------------------------------------
 
@@ -159,6 +196,7 @@ class SimulatedPhone(PhoneBackend):
         encoder.options = {
             "preset": "ultrafast",
             "tune": "zerolatency",
+            "forced-idr": "1",  # a keyframe asked for is one a stream can start from, as the iPhone's is
             "x265-params": f"log-level=none:repeat-headers=1:vbv-maxrate={self.bit_rate // 1000}"
             f":vbv-bufsize={self.bit_rate // 2000}:colormatrix=bt709:colorprim=bt709:transfer=bt709",
         }
@@ -320,3 +358,17 @@ class SimulatedPhone(PhoneBackend):
 
     async def set_audio(self, enabled: bool) -> None:
         self.audio = enabled
+
+    async def set_sound_tap(self, enabled: bool) -> None:
+        self.sound_tap = enabled
+
+    async def set_battery_reports(self, enabled: bool) -> None:
+        self.battery_reports = enabled
+        if enabled:
+            self.events.battery(self.battery)
+
+    def set_battery(self, level: BatteryLevel) -> None:
+        """For tests: the battery changes."""
+        self.battery = level
+        if self.battery_reports:
+            self.events.battery(level)

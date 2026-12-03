@@ -121,7 +121,7 @@ def main() -> int:
     instance = _instance_name(args.demo)
     if _tell_running_copy(instance, show=not args.tray):
         return 0
-    app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
+    app.styleHints().setColorScheme(Qt.ColorScheme.Dark)  # until the window applies the chosen theme
     _set_up_logging(args.verbose)
 
     from .core.session import Session

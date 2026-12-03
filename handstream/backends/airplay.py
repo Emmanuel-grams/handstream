@@ -154,6 +154,7 @@ class AirPlayBackend(PhoneBackend):
         self._last_video = 0.0
         self._streaming = False
         self._audio_enabled = True
+        self._sound_tap = False  # the sound goes to events.sound too, to be recorded
         self._player: Optional[WindowsPlayer] = None
         self._player_failed = False
         self._last_audio = 0.0
@@ -342,12 +343,18 @@ class AirPlayBackend(PhoneBackend):
                 logger.debug("sound packet dropped", exc_info=True)
 
     def _on_audio(self, packet: bytes) -> None:
-        if not self._audio_enabled or len(packet) <= 12 or 64 <= packet[1] & 0x7F <= 95:
+        playing, tapped = self._audio_enabled, self._sound_tap
+        if not (playing or tapped) or len(packet) <= 12 or 64 <= packet[1] & 0x7F <= 95:
             return
         header = 12 + (packet[0] & 0x0F) * 4
         payload = packet[header:]
         payload = payload[: len(payload) - len(payload) % 4]
         if not payload:
+            return
+        pcm = np.frombuffer(payload, ">i2").astype("<i2").tobytes()  # network byte order to the PC's
+        if tapped:
+            self.events.sound(pcm, AIRPLAY_RATE)
+        if not playing:
             return
         now = time.monotonic()
         if self._last_audio and now - self._last_audio < 1.0:  # longer is the phone going quiet
@@ -363,8 +370,7 @@ class AirPlayBackend(PhoneBackend):
                 self._player_failed = True
                 self.events.notice(str(exc))
         if self._player is not None:
-            # Network byte order to the PC's.
-            self._player.push(np.frombuffer(payload, ">i2").astype("<i2").tobytes())
+            self._player.push(pcm)
 
     def _report_sound(self) -> None:
         """Note in the log when the sound did not play smoothly, and why."""
@@ -383,6 +389,9 @@ class AirPlayBackend(PhoneBackend):
         self._audio_enabled = enabled
         if not enabled and self._player is not None:
             self._player.clear()
+
+    async def set_sound_tap(self, enabled: bool) -> None:
+        self._sound_tap = enabled
 
     # ---- what AirPlay cannot do -------------------------------------------------------------------
 

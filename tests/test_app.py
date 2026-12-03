@@ -718,11 +718,12 @@ class AppTests(unittest.TestCase):
         from PySide6.QtCore import QRect
         from PySide6.QtWidgets import QLabel, QStackedWidget, QWidget
 
-        from handstream.ui.main_window import STYLE, SetupPage
+        from handstream.ui import theme
+        from handstream.ui.main_window import SetupPage
 
         # As in the window: the page waits behind the picture while the window changes size.
         stack, page, picture = QStackedWidget(), SetupPage(), QWidget()
-        stack.setStyleSheet(STYLE)
+        stack.setStyleSheet(theme.main_style(theme.DARK))
         stack.addWidget(page)
         stack.addWidget(picture)
         page.show_status(Status(Phase.WAITING_FOR_AIRPLAY, "Password: 1234"))

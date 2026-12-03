@@ -86,6 +86,12 @@ class StreamInfo:
 
 
 @dataclass(frozen=True)
+class BatteryLevel:
+    percent: int
+    charging: bool = False
+
+
+@dataclass(frozen=True)
 class Contact:
     """One finger. ``x``/``y`` are 0..1 in the panel's native (portrait) orientation."""
 
@@ -123,6 +129,9 @@ class BackendEvents:
     clipboard: Callable[[ClipboardContent], None] = _ignore
     notice: Callable[[str], None] = _ignore  # short message worth showing once
     stream_info: Callable[[StreamInfo], None] = _ignore  # each time a video stream starts
+    # Only while asked for (set_sound_tap): the phone's sound as 16-bit little-endian stereo, and its rate.
+    sound: Callable[[bytes, int], None] = _ignore
+    battery: Callable[[Optional[BatteryLevel]], None] = _ignore  # while asked for (set_battery_reports)
 
 
 class Button(enum.Enum):
@@ -186,3 +195,9 @@ class PhoneBackend(abc.ABC):
 
     async def set_wireless(self, enabled: bool) -> None:
         """Also connect over Wi-Fi when the cable is out."""
+
+    async def set_sound_tap(self, enabled: bool) -> None:
+        """Hand the phone's sound to ``events.sound`` as well (to record it), whether or not it plays."""
+
+    async def set_battery_reports(self, enabled: bool) -> None:
+        """Report the phone's battery to ``events.battery`` now and whenever it changes; None when it can't."""

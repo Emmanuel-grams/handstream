@@ -63,12 +63,15 @@ from pymobiledevice3.services.mobile_image_mounter import (
     fetch_personalized_ddi,
     uses_cryptex_image,
 )
+from pymobiledevice3.services.diagnostics import DiagnosticsService
 from pymobiledevice3.services.power_assertion import PowerAssertionService
 
 from ..core import rtp
+from ..core.audio import RATE as PHONE_SOUND_RATE
 from ..core.audio import AacEldDecoder, AudioUnavailable, WindowsPlayer
 from ..core.perf import perf
 from .base import (
+    BatteryLevel,
     Button,
     Capability,
     ClipboardContent,
@@ -100,6 +103,8 @@ _BUTTONS: dict[Button, tuple[int, int, float]] = {  # HID usage page, usage, sec
 _TOUCH_SETTLE = 0.6
 _AUDIO_SILENCE_SECONDS = 6.0  # without a single sound packet (silence sends 100 a second)
 _AUDIO_RETRY_SECONDS = 1.0
+_BATTERY_SECONDS = 60.0  # a percent takes minutes to change
+_NOT_SENT = object()
 _KEY_GAP, _BUTTON_GAP = 0.012, 0.08  # reports closer together than this can be taken for one
 _KEYBOARD_IDLE_CLOSE = 12.0  # give the on-screen keyboard back after this long without a key
 _STALL_SECONDS = 3.5
@@ -334,9 +339,13 @@ class IPhoneBackend(PhoneBackend):
         self._last_keyframe_request = 0.0
         self._keyframe_wanted: Optional[float] = None  # since when
         self._audio_enabled = True
+        self._sound_tap = False  # the sound goes to events.sound too, to be recorded
         self._player: Optional[WindowsPlayer] = None
         self._player_failed = False
         self._fir_sequence = 0
+        self._battery_reports = False
+        self._battery_wanted = asyncio.Event()
+        self._battery_sent: Any = _NOT_SENT
 
     # ---- session ----------------------------------------------------------------------------
 
@@ -617,6 +626,7 @@ class IPhoneBackend(PhoneBackend):
                 group.create_task(self._display_loop(), name="display")
                 group.create_task(self._keep_awake_loop(), name="keep-awake")
                 group.create_task(self._clipboard_loop(), name="clipboard")
+                group.create_task(self._battery_loop(), name="battery")
         except BaseExceptionGroup as errors:
             # One task failing cancels the rest; report the one that matters.
             retry = errors.subgroup(_Retry)
@@ -860,13 +870,19 @@ class IPhoneBackend(PhoneBackend):
                 cycles += 1
             sound.highest_seq = max(sound.highest_seq, (cycles << 16) | seq)
             perf.count("audio_packets")
-            if not self._audio_enabled:
-                continue
+            playing, tapped = self._audio_enabled, self._sound_tap
+            if not (playing or tapped):
+                continue  # not even decoded
             header = 12 + (packet[0] & 0x0F) * 4
             pcm = decoder.decode(packet[header:])
-            player = self._ensure_player()
-            if player is not None and pcm:
-                player.push(pcm)
+            if not pcm:
+                continue
+            if playing:
+                player = self._ensure_player()
+                if player is not None:
+                    player.push(pcm)
+            if tapped:
+                self.events.sound(pcm, PHONE_SOUND_RATE)
 
     async def _audio_loop(self, stream: _Stream) -> None:
         """Play the phone's sound, and start the sound stream again whenever it goes quiet.
@@ -915,6 +931,9 @@ class IPhoneBackend(PhoneBackend):
         self._audio_enabled = enabled
         if not enabled and self._player is not None:
             self._player.clear()
+
+    async def set_sound_tap(self, enabled: bool) -> None:
+        self._sound_tap = enabled
 
     def _on_unit(self, data: bytes, is_key: bool) -> None:
         perf.count("frames_in")
@@ -1157,6 +1176,39 @@ class IPhoneBackend(PhoneBackend):
             except Exception:
                 logger.debug("keep-awake not renewed", exc_info=True)
             await asyncio.sleep(90)
+
+    # ---- battery ----------------------------------------------------------------------------------
+
+    async def set_battery_reports(self, enabled: bool) -> None:
+        self._battery_reports = enabled
+        self._battery_sent = _NOT_SENT  # turned on again: say it again
+        self._battery_wanted.set()
+
+    async def _battery_loop(self) -> None:
+        """While asked for: the battery now, then each minute, told only when it changed."""
+        self._battery_sent = _NOT_SENT  # a new connection: say it again
+        while True:
+            if self._battery_reports:
+                level = await self._read_battery()
+                if level != self._battery_sent:
+                    self._battery_sent = level
+                    self.events.battery(level)
+            self._battery_wanted.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._battery_wanted.wait(), _BATTERY_SECONDS)
+
+    async def _read_battery(self) -> Optional[BatteryLevel]:
+        try:
+            async with DiagnosticsService(self._rsd) as service:
+                info = await asyncio.wait_for(service.get_battery_info(), 10)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("battery not read", exc_info=True)
+            return None
+        if info is None or info.level is None:
+            return None
+        return BatteryLevel(max(0, min(100, int(info.level))), bool(info.is_charging))
 
 
 @dataclass

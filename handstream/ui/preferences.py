@@ -1,5 +1,5 @@
 """What the user can choose: what closing does, what happens when mirroring ends, the AirPlay password,
-the intro and starting with Windows; and the window to choose them in."""
+the intro, starting with Windows, and the extras; and the window to choose them in."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -16,9 +17,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
+
+from . import theme
 
 APP_NAME = "Handstream"
 
@@ -26,6 +30,25 @@ CLOSE_TO_TRAY = "close_to_tray"  # closing the window keeps the app running in t
 TRAY_WHEN_ENDED = "tray_when_mirroring_ends"  # the window goes there when the phone stops mirroring
 INTRO = "intro"
 TRAY_HINT_SHOWN = "tray_hint_shown"
+
+# The extras. Each is off until turned on, except telling about a new version.
+RECORDING = "recording"  # a record button on the rail
+SCREENSHOT_TO_CLIPBOARD = "screenshot_to_clipboard"
+SHOW_TAPS = "show_taps"  # a circle where the mouse touches the phone's screen
+BATTERY = "battery"  # the phone's battery below the picture and in the notification area
+HOTKEY = "hotkey"  # Ctrl+Alt+H shows or hides the window from any app
+FOLLOW_WINDOWS = "follow_windows_theme"  # light or dark as Windows is, and high contrast
+UPDATES = "check_for_updates"  # ask GitHub once a day for the newest version's number
+EXTRAS = {
+    RECORDING: False,
+    SCREENSHOT_TO_CLIPBOARD: False,
+    SHOW_TAPS: False,
+    BATTERY: False,
+    HOTKEY: False,
+    FOLLOW_WINDOWS: False,
+    UPDATES: True,
+}
+HOTKEY_TEXT = "Ctrl+Alt+H"
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -40,6 +63,11 @@ def tray_when_ended(settings: QSettings) -> bool:
 
 def intro_on(settings: QSettings) -> bool:
     return bool(settings.value(INTRO, True, bool))
+
+
+def extra(settings: QSettings, key: str) -> bool:
+    """Whether an extra is on: as chosen, or as it comes."""
+    return bool(settings.value(key, EXTRAS[key], bool))
 
 
 # ---- starting with Windows: a value under the user's own Run key, nothing else ---------------------------
@@ -85,20 +113,51 @@ def set_start_with_windows(on: bool) -> bool:
 
 # ---- the window -------------------------------------------------------------------------------------------
 
-SETTINGS_STYLE = """
-QDialog { background: #15171c; }
-QLabel#section { font-size: 15px; font-weight: 600; color: #ffffff; }
-QLabel#password { font-family: "Cascadia Mono", Consolas; font-size: 24px; font-weight: 600; color: #ffffff; }
-QRadioButton, QCheckBox { spacing: 10px; padding: 3px 0; }
-QPushButton#secondary { background: #262a33; border: 1px solid #3a3f4a; padding: 7px 16px; font-weight: 400; }
-QPushButton#secondary:hover { background: #2e323c; border-color: #4a505c; }
-QPushButton#secondary:pressed { background: #23262d; }
-QPushButton:focus { outline: none; border: 1px solid #8cc8ff; }
-"""
+# (key, the choice, what it does). Shown in this order.
+_EXTRAS_SHOWN = (
+    (
+        RECORDING,
+        "Record the screen",
+        "Adds a record button to the controls (Alt+V). It saves the phone's picture and sound as they "
+        "arrive, without re-encoding, to Videos\\Handstream.",
+    ),
+    (
+        SCREENSHOT_TO_CLIPBOARD,
+        "Copy screenshots to the clipboard as well",
+        "They are still saved to Pictures\\Handstream, and a click on the message that says so opens the folder.",
+    ),
+    (
+        SHOW_TAPS,
+        "Show where you click on the phone's screen",
+        "A circle follows each click and drag, for anyone watching your screen. It is drawn on this PC only: "
+        "not on the phone, and not in recordings.",
+    ),
+    (
+        BATTERY,
+        "Show the phone's battery",
+        "Below the phone and in the notification area, with a warning at 20%. Over the cable and Wi-Fi; "
+        "AirPlay doesn't tell.",
+    ),
+    (HOTKEY, f"Show or hide {APP_NAME} with {HOTKEY_TEXT} from any app", ""),
+    (
+        FOLLOW_WINDOWS,
+        "Follow Windows: light or dark, and high contrast",
+        f"When it's off, {APP_NAME} stays dark.",
+    ),
+    (
+        UPDATES,
+        "Tell me when there is a new version",
+        f"Once a day the installed {APP_NAME} asks GitHub for the newest version's number. Nothing else is "
+        "sent, and nothing is downloaded: it only tells you.",
+    ),
+)
 
 
 class SettingsDialog(QDialog):
     """Choices take effect at once; Close only closes."""
+
+    extra_changed = Signal(str, bool)  # key, on
+    check_now = Signal()
 
     def __init__(
         self,
@@ -113,11 +172,20 @@ class SettingsDialog(QDialog):
         self._password = password
         self._new_password = new_password
         self.setWindowTitle(f"{APP_NAME} settings")
-        self.setStyleSheet(SETTINGS_STYLE)
-        self.setMinimumWidth(480)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(24, 22, 24, 20)
+        self.setStyleSheet(theme.settings_style(theme.DARK))
+        self.setMinimumWidth(500)
+
+        # Everything but Close scrolls, when the screen is too short for it all.
+        page = QWidget(objectName="page")
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(24, 22, 24, 8)
         outer.setSpacing(6)
+        scroll = QScrollArea()
+        scroll.setWidget(page)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._page, self._scroll = page, scroll
 
         def section(title: str, first: bool = False) -> None:
             if not first:
@@ -125,9 +193,9 @@ class SettingsDialog(QDialog):
             outer.addWidget(QLabel(title, objectName="section"))
             outer.addSpacing(2)
 
-        def note(text: str) -> QLabel:
+        def note(text: str, indent: bool = False) -> QLabel:
             label = QLabel(text, objectName="muted", wordWrap=True)
-            label.setContentsMargins(0, 0, 0, 0)
+            label.setContentsMargins(30 if indent else 0, 0, 0, 4 if indent else 0)
             outer.addWidget(label)
             return label
 
@@ -189,15 +257,59 @@ class SettingsDialog(QDialog):
         self.startup_box.toggled.connect(self._on_startup)
         outer.addWidget(self.startup_box)
 
-        outer.addSpacing(22)
+        section("Extras")
+        note("Each one is off until you turn it on, except telling you about a new version.")
+        outer.addSpacing(4)
+        self.extra_boxes: dict[str, QCheckBox] = {}
+        self.extra_notes: dict[str, QLabel] = {}
+        for key, text, about in _EXTRAS_SHOWN:
+            box = QCheckBox(text)
+            box.setChecked(extra(settings, key))
+            box.toggled.connect(lambda on, k=key: self._on_extra(k, on))
+            self.extra_boxes[key] = box
+            if key == UPDATES:
+                row = QHBoxLayout()
+                row.addWidget(box)
+                row.addStretch(1)
+                self.check_button = QPushButton("Check now", objectName="secondary")
+                self.check_button.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.check_button.clicked.connect(self.check_now)
+                row.addWidget(self.check_button)
+                outer.addLayout(row)
+            else:
+                outer.addWidget(box)
+            self.extra_notes[key] = note(about, indent=True)
+            self.extra_notes[key].setVisible(bool(about))
+        self.update_status = QLabel("", objectName="muted", wordWrap=True)
+        self.update_status.setContentsMargins(30, 0, 0, 0)
+        self.update_status.setOpenExternalLinks(True)
+        self.update_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.update_status.hide()
+        outer.addWidget(self.update_status)
+        outer.addStretch(1)
+
         buttons = QHBoxLayout()
+        buttons.setContentsMargins(24, 12, 24, 20)
         buttons.addStretch(1)
         done = QPushButton("Close")
         done.setCursor(Qt.CursorShape.PointingHandCursor)
         done.setDefault(True)
         done.clicked.connect(self.close)
         buttons.addWidget(done)
-        outer.addLayout(buttons)
+        frame = QVBoxLayout(self)
+        frame.setContentsMargins(0, 0, 0, 0)
+        frame.setSpacing(0)
+        frame.addWidget(scroll, 1)
+        frame.addLayout(buttons)
+        self._fit_to_screen()
+
+    def _fit_to_screen(self) -> None:
+        """As tall as everything in it, but never taller than most of the screen: then it scrolls."""
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        room = screen.availableGeometry().height() * 0.86 if screen is not None else 800
+        self._page.adjustSize()
+        wanted = self._page.sizeHint().height() + 70  # and the row with Close
+        self.resize(max(self.minimumWidth(), self._page.sizeHint().width()), int(min(wanted, room)))
 
     def _on_new_password(self) -> None:
         self.password_label.setText(self._new_password())
@@ -207,6 +319,25 @@ class SettingsDialog(QDialog):
             self.startup_box.blockSignals(True)
             self.startup_box.setChecked(starts_with_windows())
             self.startup_box.blockSignals(False)
+
+    def _on_extra(self, key: str, on: bool) -> None:
+        self._settings.setValue(key, on)
+        self.extra_changed.emit(key, on)
+
+    def set_extra_note(self, key: str, text: str) -> None:
+        """Say something about an extra under it (that its shortcut is taken, say), or the usual words."""
+        default = next(about for k, _, about in _EXTRAS_SHOWN if k == key)
+        label = self.extra_notes[key]
+        label.setText(text or default)
+        label.setVisible(bool(text or default))
+
+    def set_update_status(self, text: str) -> None:
+        """What the last check found. May hold a link (rich text)."""
+        self.update_status.setText(text)
+        self.update_status.setVisible(bool(text))
+
+    def set_theme(self, t: theme.Theme) -> None:
+        self.setStyleSheet(theme.settings_style(t))
 
     def refresh(self) -> None:
         """The choices as they are now (they may have changed while it was closed)."""
@@ -218,12 +349,26 @@ class SettingsDialog(QDialog):
         self.startup_box.blockSignals(True)
         self.startup_box.setChecked(starts_with_windows())
         self.startup_box.blockSignals(False)
+        for key, box in self.extra_boxes.items():
+            box.blockSignals(True)
+            box.setChecked(extra(self._settings, key))
+            box.blockSignals(False)
 
 
 __all__ = [
     "APP_NAME",
+    "BATTERY",
+    "EXTRAS",
+    "FOLLOW_WINDOWS",
+    "HOTKEY",
+    "HOTKEY_TEXT",
+    "RECORDING",
+    "SCREENSHOT_TO_CLIPBOARD",
+    "SHOW_TAPS",
     "SettingsDialog",
+    "UPDATES",
     "close_to_tray",
+    "extra",
     "intro_on",
     "set_start_with_windows",
     "starts_with_windows",

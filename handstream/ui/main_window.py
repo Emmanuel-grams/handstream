@@ -6,6 +6,7 @@ import ctypes
 import ctypes.wintypes
 import logging
 import sys
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +19,7 @@ from PySide6.QtCore import (
     QIODevice,
     QMimeData,
     QPoint,
+    QProcess,
     QRect,
     QRectF,
     QSettings,
@@ -25,6 +27,7 @@ from PySide6.QtCore import (
     QStandardPaths,
     Qt,
     QTimer,
+    QUrl,
     Signal,
 )
 from PySide6.QtGui import (
@@ -33,6 +36,7 @@ from PySide6.QtGui import (
     QCloseEvent,
     QColor,
     QCursor,
+    QDesktopServices,
     QFont,
     QFontDatabase,
     QGuiApplication,
@@ -59,14 +63,28 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..backends.base import Button, Capability, ClipboardContent, Phase, PhoneInfo, Status, StreamInfo
+from .. import __version__
+from ..backends.base import BatteryLevel, Button, Capability, ClipboardContent, Phase, PhoneInfo, Status, StreamInfo
 from ..core import keymap, ocr
+from ..core.hotkey import GlobalHotkey
 from ..core.session import Exact, Quality, Session, Stats
+from ..core.updates import UpdateChecker, due, is_newer, release_page
+from . import theme
 from .preferences import (
     APP_NAME,
+    BATTERY,
+    EXTRAS,
+    FOLLOW_WINDOWS,
+    HOTKEY,
+    HOTKEY_TEXT,
+    RECORDING,
+    SCREENSHOT_TO_CLIPBOARD,
+    SHOW_TAPS,
     TRAY_HINT_SHOWN,
+    UPDATES,
     SettingsDialog,
     close_to_tray,
+    extra,
     tray_when_ended,
 )
 from .video_view import VideoView, is_controls_key
@@ -105,36 +123,40 @@ def keep_aspect(
         bottom = top + height + extra[1]
     return left, top, right, bottom
 
-STYLE = """
-QMainWindow, QWidget#body { background: #0e0f12; }
-QWidget { color: #e8e9ec; font-family: "Segoe UI"; font-size: 13px; }
-QWidget#rail { background: #15171c; border-left: 1px solid #23262d; }
-QWidget#strip { background: #15171c; border-top: 1px solid #23262d; }
-QToolButton { border: none; border-radius: 8px; padding: 0; background: transparent; color: #c3c6cd; }
-QToolButton:hover { background: #24272f; color: #ffffff; }
-QToolButton:pressed { background: #2e323c; }
-QToolButton:checked { background: rgba(59, 130, 196, 0.24); color: #8cc8ff; }
-QToolButton:checked:hover { background: rgba(59, 130, 196, 0.34); }
-QToolButton:disabled { color: #5d616b; }
-QToolButton:focus { outline: none; border: 1px solid #3b82c4; }
-QToolButton#seg { padding: 3px 10px; border-radius: 6px; color: #a9adb7; font-size: 12px; }
-QToolButton#seg:checked { background: #2a2e37; color: #ffffff; }
-QFrame#divider { background: #262a32; margin: 4px 0; }
-QLabel#muted { color: #969ba6; font-size: 12px; }
-QLabel#pill { border-radius: 9px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
-QLabel#title { font-size: 22px; font-weight: 600; }
-QLabel#text { color: #b7bbc5; font-size: 14px; }
-QLabel#note { color: #969ba6; font-size: 12px; border-left: 2px solid #2d3440; padding-left: 10px; }
-QPushButton { background: #0a6ed1; border: none; border-radius: 8px; padding: 10px 20px; font-weight: 600; }
-QPushButton:hover { background: #1a7fe3; }
-QPushButton:pressed { background: #085bb0; }
-QPushButton#link { background: transparent; color: #6cb4ff; padding: 4px 0; font-weight: 400; }
-QPushButton#link:hover { color: #9acbff; text-decoration: underline; }
-QToolButton#float { background: rgba(21, 23, 28, 200); border: 1px solid #343842; border-radius: 16px; }
-QToolButton#float:hover { background: #24272f; }
-QToolButton#float:checked { background: #14406b; border-color: #3b82c4; color: #8cc8ff; }
-QToolTip { background: #23262d; color: #e8e9ec; border: 1px solid #343842; padding: 4px 6px; }
-"""
+# Windows tells every window when its colours or its light or dark change.
+WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED = 0x001A, 0x0015, 0x031A
+LOW_BATTERY = 20  # percent: at or below this, one warning, until it is charged again
+RECORD_GLYPH = 0xE7C8
+UPDATE_CHECKED_AT, UPDATE_TOLD = "update_checked_at", "update_told"
+_FIRST_UPDATE_CHECK_MS = 10_000  # after starting, so starting stays quick
+
+
+def battery_glyph(level: BatteryLevel) -> int:
+    """Segoe Fluent Icons' battery, filled to the nearest tenth; with a plug while charging."""
+    tenth = min(10, max(0, round(level.percent / 10)))
+    if level.charging:
+        return 0xE85A + tenth if tenth <= 8 else (0xE83E if tenth == 9 else 0xEA93)
+    return 0xE850 + tenth if tenth < 10 else 0xE83F
+
+
+def show_in_folder(path: Path) -> None:
+    """Open the file's folder in File Explorer, with the file selected."""
+    process = QProcess()
+    process.setProgram("explorer.exe")
+    if sys.platform == "win32":
+        process.setNativeArguments(f'/select,"{path}"')
+    else:
+        process.setArguments([str(path.parent)])
+    if not process.startDetached():
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+
+
+def clock(seconds: float) -> str:
+    """0:42, 12:05, 1:02:09."""
+    whole = int(seconds)
+    hours, rest = divmod(whole, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
 # (phase) -> title, body, button label, note
 PAGES: dict[Phase, tuple[str, str, str, str]] = {
@@ -240,20 +262,25 @@ class Glyph(QIconEngine):
     Painted without sub-pixel smoothing: as text, Windows' ClearType gave the icons colour fringes.
     """
 
-    REST, HOVER, ON, DISABLED = "#c3c6cd", "#ffffff", "#8cc8ff", "#5d616b"
+    REST, HOVER, ON, DISABLED = theme.DARK.icon, theme.DARK.icon_hover, theme.DARK.icon_on, theme.DARK.icon_off
+    RECORD = theme.DARK.record  # "on" for the record button, and for a low battery
 
-    def __init__(self, glyph: int = 0, letters: str = "") -> None:
+    @classmethod
+    def use(cls, t: theme.Theme) -> None:
+        cls.REST, cls.HOVER, cls.ON, cls.DISABLED, cls.RECORD = t.icon, t.icon_hover, t.icon_on, t.icon_off, t.record
+
+    def __init__(self, glyph: int = 0, letters: str = "", record: bool = False) -> None:
         super().__init__()
-        self._glyph, self._letters = glyph, letters
+        self._glyph, self._letters, self._record = glyph, letters, record
 
     def clone(self) -> "Glyph":
-        return Glyph(self._glyph, self._letters)
+        return Glyph(self._glyph, self._letters, self._record)
 
     def paint(self, painter: QPainter, rect: QRect, mode: QIcon.Mode, state: QIcon.State) -> None:
         if mode == QIcon.Mode.Disabled:
             colour = self.DISABLED
         elif state == QIcon.State.On:
-            colour = self.ON
+            colour = self.RECORD if self._record else self.ON
         elif mode in (QIcon.Mode.Active, QIcon.Mode.Selected):
             colour = self.HOVER
         else:
@@ -286,8 +313,8 @@ class Glyph(QIconEngine):
         return pixmap
 
 
-def glyph_icon(glyph: int = 0, letters: str = "") -> QIcon:
-    return QIcon(Glyph(glyph, letters))
+def glyph_icon(glyph: int = 0, letters: str = "", record: bool = False) -> QIcon:
+    return QIcon(Glyph(glyph, letters, record))
 SETUP_SIZE = QSize(560, 780)  # the window before a phone is mirrored
 
 
@@ -362,7 +389,7 @@ class MainWindow(QMainWindow):
     closed = Signal()  # really closed, not to the notification area
     _words_found = Signal(object, object, object)  # Exact, words, size
     _selection_failed = Signal(str)
-    _saved = Signal(str)
+    _saved = Signal(str, object, object)  # message, the file (or None), the picture (or None)
     _paste_ready = Signal(bool)
 
     def __init__(
@@ -373,6 +400,7 @@ class MainWindow(QMainWindow):
         modes: Optional[Callable[[str], tuple[Any, Any]]] = None,
         tray: bool = False,
         demo: bool = False,
+        update_checker: Optional[Any] = None,
     ) -> None:
         super().__init__()
         self._modes = modes  # mode name -> (main connection, capture connection) factories
@@ -401,8 +429,21 @@ class MainWindow(QMainWindow):
         self._end_timer = QTimer(self, singleShot=True, interval=1500)
         self._end_timer.timeout.connect(self._ended_for_good)
         self._worker = ThreadPoolExecutor(1, thread_name_prefix="ocr")
+        self._theme = theme.DARK
+        self._battery: Optional[BatteryLevel] = None
+        self._low_warned = False
+        self._hotkey: Optional[GlobalHotkey] = None
+        self._hotkey_note = ""
+        self._recording_problem = ""
+        self._message_opens: Optional[str] = None  # a click on the notification opens this page
+        # A new version: asked about once a day, by the installed app only (a copy run from its source
+        # code is a developer's, kept up to date with git). Check now in the settings works in both.
+        self.auto_update_checks = bool(getattr(sys, "frozen", False))
+        self._updates = update_checker if update_checker is not None else UpdateChecker()
+        self._update_asked = False
+        self._update_status = ""
+        self._new_version: Optional[str] = None
         self.setWindowTitle(APP_NAME)
-        self.setStyleSheet(STYLE)
 
         self.view = VideoView(session)
         self._setup = SetupPage()
@@ -453,8 +494,18 @@ class MainWindow(QMainWindow):
         self.view.installEventFilter(self)
         self._words_found.connect(self._on_words)
         self._selection_failed.connect(self._on_selection_failed)
-        self._saved.connect(self._toast)
+        self._saved.connect(self._on_saved)
         self._paste_ready.connect(self._on_paste_ready)
+        session.battery_changed.connect(self._on_battery)
+        session.recording_finished.connect(self._on_recording_finished)
+        session.recording_failed.connect(self._on_recording_failed)
+        self._updates.finished.connect(self._on_update_result)
+        self._update_timer = QTimer(self, interval=3600 * 1000)  # whether a day has passed, each hour
+        self._update_timer.timeout.connect(self._check_for_updates_if_due)
+        self._theme_timer = QTimer(self, singleShot=True, interval=300)  # Windows sends a few at once
+        self._theme_timer.timeout.connect(self._follow_windows)
+        self._record_timer = QTimer(self, interval=500)
+        self._record_timer.timeout.connect(self._show_recording_time)
 
         self._sync_button.setChecked(settings.value("clipboard_from_phone", True, bool))
         self._wifi_button.setChecked(settings.value("wireless", False, bool))
@@ -474,6 +525,10 @@ class MainWindow(QMainWindow):
         self._tray = self._build_tray() if tray else None
         self._update_switch_text()
         self._setup.show_status(Status(Phase.SEARCHING))
+        self.apply_theme()
+        for key in EXTRAS:
+            if key != FOLLOW_WINDOWS:  # done just above
+                self._apply_extra(key, extra(settings, key), starting=True)
         self._update_tray()
 
     # ---- building -----------------------------------------------------------------------------
@@ -534,13 +589,22 @@ class MainWindow(QMainWindow):
             self._tool(0xE7AD, "Rotate (Alt+R)", lambda: s.rotate(True)),
         ]
         paste = self._tool(0xE77F, "Paste this PC's clipboard on the phone (Ctrl+V)", self._paste)
+        self._record_button = self._tool(RECORD_GLYPH, "Record the screen and sound (Alt+V)", self._toggle_recording, True)
+        self._record_button.setObjectName("record")
+        self._record_button.setIcon(glyph_icon(RECORD_GLYPH, record=True))
+        self._record_button.hide()
         # Buttons by what they need from the phone. Where it can never do it (AirPlay), they don't show.
         self._needs = {Capability.TOUCH: [*keys, *sides, paste, self._sync_button, self._wifi_button]}
         # At the top, what acts on the phone; at the bottom, how this window and Handstream behave.
         top = [
             keys,
             sides,
-            [self._select_button, paste, self._tool(0xE722, "Save a screenshot (Alt+S)", self._save_screenshot)],
+            [
+                self._select_button,
+                paste,
+                self._tool(0xE722, "Save a screenshot (Alt+S)", self._save_screenshot),
+                self._record_button,
+            ],
         ]
         bottom = [
             [
@@ -596,6 +660,17 @@ class MainWindow(QMainWindow):
         row.addWidget(self._pill)
         row.addWidget(self._numbers)
         row.addStretch(1)
+        self._battery_icon = QLabel()
+        self._battery_icon.setFixedSize(20, 16)
+        self._battery_text = QLabel("", objectName="muted")
+        battery = QHBoxLayout()
+        battery.setSpacing(4)
+        battery.addWidget(self._battery_icon)
+        battery.addWidget(self._battery_text)
+        row.addLayout(battery)
+        row.addSpacing(6)
+        for widget in (self._battery_icon, self._battery_text):
+            widget.hide()
         self._quality_group = QButtonGroup(self)
         self._quality_buttons: dict[Quality, QToolButton] = {}
         for quality, label, tip in (
@@ -717,6 +792,11 @@ class MainWindow(QMainWindow):
                 self._intro.skip()  # the phone comes first: the intro fades at once
             if self._in_tray:
                 self._reveal()  # the phone started mirroring: here it is
+        if ended and self._session.recording:
+            self._session.stop_recording()
+        if status.phase in (Phase.SEARCHING, Phase.CLOSED, Phase.FAILED, Phase.WAITING_FOR_AIRPLAY) and self._battery:
+            self._battery = None
+            self._show_battery()
         if gone and self._can_hide() and tray_when_ended(self._settings) and self.isVisible():
             if status.phase is Phase.WAITING_FOR_AIRPLAY:
                 self._to_tray()  # AirPlay's end is already sure: away before the window changes size
@@ -728,6 +808,7 @@ class MainWindow(QMainWindow):
             self._setup.show_status(status)
             if self.view.selecting:
                 self.view.cancel_selection()
+            self.view.clear_taps()
         self._pages.setCurrentWidget(self.view if streaming else self._setup)
         self._set_controls_visible(streaming)
         if ended:
@@ -755,7 +836,7 @@ class MainWindow(QMainWindow):
         for button in self._quality_buttons.values():
             button.setVisible(exact)
         self._pill.setVisible(exact)
-        self._tidy_rail()
+        self._update_record_button()
         if not exact and self._session.quality is Quality.EXACT:
             self._quality_buttons[Quality.AUTO].setChecked(True)
 
@@ -820,6 +901,7 @@ class MainWindow(QMainWindow):
             self._restart(AIRPLAY_MODE)
         self._update_tray()
         if self._tray is not None and not self.isVisible():
+            self._message_opens = None
             self._tray.showMessage(
                 "New AirPlay password", f"{password}. Phones that knew the old one ask for this one.", app_icon()
             )
@@ -876,11 +958,11 @@ class MainWindow(QMainWindow):
             return
         share = stats.exact_share
         if share >= 0.999:
-            text, color, background = "Exact", "#7ee2a8", "#12301f"
+            text, (color, background) = "Exact", self._theme.exact
         elif share > 0.5:
-            text, color, background = f"{int(share * 100)}% exact", "#a9d7f5", "#132a3d"
+            text, (color, background) = f"{int(share * 100)}% exact", self._theme.partly
         else:
-            text, color, background = "Live", "#e8c987", "#33291a"
+            text, (color, background) = "Live", self._theme.live
         self._pill.setText(text)
         self._pill.setStyleSheet(f"color: {color}; background: {background};")
         self._pill.setToolTip("How much of the picture is pixel-exact at this moment; the rest is live video.")
@@ -1187,6 +1269,8 @@ class MainWindow(QMainWindow):
         """While an edge is dragged, keep the picture the phone's exact shape: no bars around it."""
         if sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG":
             msg = ctypes.wintypes.MSG.from_address(int(message))
+            if msg.message in (WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED) and extra(self._settings, FOLLOW_WINDOWS):
+                self._theme_timer.start()
             size = self.view.upright_size()
             if (
                 msg.message == WM_SIZING
@@ -1224,6 +1308,7 @@ class MainWindow(QMainWindow):
             Qt.Key.Key_L: lambda: s.button(Button.LOCK),
             Qt.Key.Key_R: lambda: s.rotate(True),
             Qt.Key.Key_S: self._save_screenshot,
+            Qt.Key.Key_V: self._toggle_recording,
             Qt.Key.Key_T: self._toggle_selection,
             Qt.Key.Key_1: self._toggle_pixels,
             Qt.Key.Key_I: self._show_details,
@@ -1246,15 +1331,269 @@ class MainWindow(QMainWindow):
                 exact = done.result()
                 folder.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(exact.png)  # the phone's own file, not a re-encode
-                self._saved.emit(f"Saved to Pictures\\Handstream: {path.name}")
+                self._saved.emit(f"Saved to Pictures\\Handstream: {path.name}", path, exact.png)
             except Exception:
                 logger.exception("screenshot failed")
-                self._saved.emit("The screenshot could not be taken")
+                self._saved.emit("The screenshot could not be taken", None, None)
 
         self._session.take_exact().add_done_callback(save)
 
-    def _toast(self, message: str) -> None:
-        self.view.toast(message)
+    def _on_saved(self, message: str, path: Optional[Path], png: Optional[bytes]) -> None:
+        if path is None or png is None or not extra(self._settings, SCREENSHOT_TO_CLIPBOARD):
+            self._toast(message)
+            return
+        image = QImage.fromData(png)
+        if not image.isNull():
+            mime = QMimeData()
+            mime.setImageData(image)
+            self._clipboard.setMimeData(mime)
+            message = f"Saved to Pictures\\Handstream and copied: {path.name}"
+        self._toast(message, lambda: show_in_folder(path), "Show in folder")
+
+    def _toast(self, message: str, action: Optional[Callable[[], None]] = None, action_text: str = "") -> None:
+        self.view.toast(message, action, action_text)
+
+    # ---- the extras -----------------------------------------------------------------------------------
+
+    def _apply_extra(self, key: str, on: bool, starting: bool = False) -> None:
+        """An extra was turned on or off in the settings (or the window is starting with it)."""
+        if key == RECORDING:
+            self._session.keep_recent_video(on)
+            if not on and self._session.recording:
+                self._session.stop_recording()
+            self._update_record_button()
+        elif key == SHOW_TAPS:
+            self.view.show_taps = on
+            if not on:
+                self.view.clear_taps()
+        elif key == BATTERY:
+            self._session.set_battery_reports(on)
+            if not on:
+                self._battery, self._low_warned = None, False
+            self._show_battery()
+        elif key == HOTKEY:
+            self._apply_hotkey(on)
+        elif key == FOLLOW_WINDOWS:
+            self.apply_theme()
+        elif key == UPDATES:
+            self._apply_updates(on, starting)
+        # Copying screenshots needs nothing until the next screenshot.
+
+    # ---- recording ----
+
+    def _update_record_button(self) -> None:
+        shown = extra(self._settings, RECORDING) and bool(self._session.capabilities & Capability.VIDEO)
+        self._record_button.setVisible(shown)
+        self._record_button.setEnabled(shown)
+        self._tidy_rail()
+
+    def _toggle_recording(self, *_: Any) -> None:
+        if self._session.recording:
+            self._session.stop_recording()
+        elif self._phase is Phase.STREAMING and self._record_button.isEnabled():
+            videos = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.MoviesLocation)
+            path = Path(videos) / "Handstream" / f"iPhone {datetime.now():%Y-%m-%d %H.%M.%S}.mp4"
+            self._recording_problem = ""
+            self._session.start_recording(path)
+            self._record_timer.start()
+            self._show_recording_time()
+            self._toast("Recording the screen and sound. Alt+V stops.")
+        self._record_button.setChecked(self._session.recording)
+        tip = "Stop recording (Alt+V)" if self._session.recording else "Record the screen and sound (Alt+V)"
+        self._record_button.setToolTip(tip)
+        self._record_button.setAccessibleName(tip)
+
+    def _show_recording_time(self) -> None:
+        if not self._session.recording:
+            self._record_timer.stop()
+            self.view.set_recording("")
+            return
+        self.view.set_recording(clock(self._session.recording_seconds))
+
+    def _on_recording_failed(self, message: str) -> None:
+        self._recording_problem = message
+        self._session.stop_recording()
+
+    def _on_recording_finished(self, paths: list[Path]) -> None:
+        self._record_timer.stop()
+        self.view.set_recording("")
+        self._record_button.setChecked(self._session.recording)
+        self._record_button.setToolTip("Record the screen and sound (Alt+V)")
+        self._record_button.setAccessibleName("Record the screen and sound (Alt+V)")
+        problem, self._recording_problem = self._recording_problem, ""
+        if self._closing:
+            return
+        if not paths:
+            self._toast(problem or "Nothing was recorded: no picture came from the phone")
+            return
+        more = f" and {len(paths) - 1} more" if len(paths) > 1 else ""
+        if problem:
+            message = f"{problem}. What came before is saved."
+        else:
+            message = f"Saved to Videos\\Handstream: {paths[0].name}{more}"
+        last = paths[-1]
+        self._toast(message, lambda: show_in_folder(last), "Show in folder")
+
+    # ---- battery ----
+
+    def _on_battery(self, level: Optional[BatteryLevel]) -> None:
+        if not extra(self._settings, BATTERY):
+            return
+        self._battery = level
+        if level is not None:
+            if level.charging or level.percent > LOW_BATTERY:
+                self._low_warned = False  # charged again: the next time it runs low, it says so again
+            elif not self._low_warned:
+                self._low_warned = True
+                self._tell(f"The iPhone's battery is at {level.percent}%", "Charge it soon.")
+        self._show_battery()
+
+    def _show_battery(self) -> None:
+        level = self._battery
+        for widget in (self._battery_icon, self._battery_text):
+            widget.setVisible(level is not None)
+        if level is not None:
+            low = level.percent <= LOW_BATTERY and not level.charging
+            icon = glyph_icon(battery_glyph(level), record=True)
+            state = QIcon.State.On if low else QIcon.State.Off
+            self._battery_icon.setPixmap(icon.pixmap(QSize(20, 16), self.devicePixelRatioF(), QIcon.Mode.Normal, state))
+            self._battery_text.setText(f"{level.percent}%")
+            self._battery_text.setObjectName("low" if low else "muted")
+            self._battery_text.style().unpolish(self._battery_text)
+            self._battery_text.style().polish(self._battery_text)
+            tip = f"The iPhone's battery: {level.percent}%" + (", charging" if level.charging else "")
+            for widget in (self._battery_icon, self._battery_text):
+                widget.setToolTip(tip)
+                widget.setAccessibleName(tip)
+        self._update_tray()
+
+    def _tell(self, title: str, text: str, opens: Optional[str] = None) -> None:
+        """Something worth knowing: in the window when it shows, else from the notification area."""
+        if self._tray is not None and (not self.isVisible() or self._in_tray):
+            self._message_opens = opens
+            self._tray.showMessage(title, text, app_icon())
+        elif opens is not None:
+            self._toast(title, lambda: QDesktopServices.openUrl(QUrl(opens)), "Open")
+        else:
+            self._toast(f"{title}. {text}")
+
+    # ---- a new version ----
+
+    def _apply_updates(self, on: bool, starting: bool = False) -> None:
+        if not on:
+            self._update_timer.stop()
+            self._new_version = None
+            self._set_update_status("")
+            self._update_tray()
+            return
+        if self.auto_update_checks:
+            self._update_timer.start()
+            QTimer.singleShot(_FIRST_UPDATE_CHECK_MS if starting else 0, self._check_for_updates_if_due)
+
+    def _check_for_updates_if_due(self) -> None:
+        if not extra(self._settings, UPDATES) or self._closing:
+            return
+        try:
+            last = float(self._settings.value(UPDATE_CHECKED_AT, 0.0))
+        except (TypeError, ValueError):
+            last = 0.0
+        if due(last):
+            self._check_for_updates(asked=False)
+
+    def check_for_updates_now(self) -> None:
+        """The settings' Check now."""
+        self._check_for_updates(asked=True)
+
+    def _check_for_updates(self, asked: bool) -> None:
+        self._update_asked = self._update_asked or asked
+        self._settings.setValue(UPDATE_CHECKED_AT, time.time())
+        if asked:
+            self._set_update_status("Asking GitHub…")
+        self._updates.check()
+
+    def _on_update_result(self, latest: Optional[str]) -> None:
+        asked, self._update_asked = self._update_asked, False
+        if self._closing:
+            return
+        if latest is None:
+            if asked:
+                self._set_update_status("GitHub could not be reached just now. Try again later.")
+            return
+        if not is_newer(latest):
+            self._new_version = None
+            self._set_update_status(f"You have the newest version, {__version__}." if asked else "")
+            self._update_tray()
+            return
+        self._new_version = latest
+        page = release_page(latest)
+        self._set_update_status(
+            f"Version {latest} is out; you have {__version__}. "
+            f'<a href="{page}" style="color: {self._theme.link}">Get it from GitHub</a>'
+        )
+        self._update_tray()
+        if not asked and self._settings.value(UPDATE_TOLD, "") != latest:
+            self._settings.setValue(UPDATE_TOLD, latest)  # once per version
+            self._tell(f"{APP_NAME} {latest} is out", "Click to open its download page on GitHub.", page)
+
+    def _set_update_status(self, text: str) -> None:
+        self._update_status = text
+        if self._settings_dialog is not None:
+            self._settings_dialog.set_update_status(text)
+
+    def _open_new_version(self) -> None:
+        if self._new_version is not None:
+            QDesktopServices.openUrl(QUrl(release_page(self._new_version)))
+
+    # ---- the shortcut from any app ----
+
+    def _apply_hotkey(self, on: bool) -> None:
+        note = ""
+        if on:
+            if self._hotkey is None:
+                self._hotkey = GlobalHotkey()
+                self._hotkey.pressed.connect(self._on_hotkey)
+            if not self._hotkey.register():
+                note = (
+                    f"Another app is already using {HOTKEY_TEXT}, so Windows can't give it to {APP_NAME}. "
+                    "Once that app lets it go, turn this off and on again."
+                )
+        elif self._hotkey is not None:
+            self._hotkey.unregister()
+        self._hotkey_note = note
+        if self._settings_dialog is not None:
+            self._settings_dialog.set_extra_note(HOTKEY, note)
+
+    def _on_hotkey(self) -> None:
+        """Hide the window if it is in front; otherwise bring it."""
+        if self._closing:
+            return
+        if self.isVisible() and not self.isMinimized() and self.isActiveWindow():
+            if self._can_hide():
+                self._close_to_tray()
+            else:
+                self.showMinimized()
+        else:
+            self.show_from_tray()
+
+    # ---- light, dark and high contrast ----
+
+    def apply_theme(self) -> None:
+        """Dark, or as Windows is when "Follow Windows" is on. Everything is drawn again in it."""
+        t = theme.choose(extra(self._settings, FOLLOW_WINDOWS))
+        self._theme = t
+        Glyph.use(t)
+        self.setStyleSheet(theme.main_style(t))
+        self.view.set_theme(t)
+        if self._settings_dialog is not None:
+            self._settings_dialog.set_theme(t)
+        for button in self.findChildren(QToolButton):
+            button.update()
+        if self._battery is not None:
+            self._show_battery()
+
+    def _follow_windows(self) -> None:
+        if extra(self._settings, FOLLOW_WINDOWS) and theme.choose(True) != self._theme:
+            self.apply_theme()
 
     # ---- the notification area ----------------------------------------------------------------------
 
@@ -1263,6 +1602,8 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         opener = menu.addAction(f"Open {APP_NAME}", self.show_from_tray)
         menu.setDefaultAction(opener)  # in bold: what a click on the icon does
+        self._tray_update = menu.addAction("", self._open_new_version)
+        self._tray_update.setVisible(False)
         menu.addSeparator()
         self._tray_state = menu.addAction("")
         self._tray_state.setEnabled(False)
@@ -1275,9 +1616,16 @@ class MainWindow(QMainWindow):
         menu.addAction(f"Quit {APP_NAME}", self.quit)
         tray.setContextMenu(menu)
         tray.activated.connect(self._on_tray_activated)
-        tray.messageClicked.connect(self.show_from_tray)
+        tray.messageClicked.connect(self._on_message_clicked)
         tray.show()
         return tray
+
+    def _on_message_clicked(self) -> None:
+        opens, self._message_opens = self._message_opens, None
+        if opens is not None:
+            QDesktopServices.openUrl(QUrl(opens))
+        else:
+            self.show_from_tray()
 
     def _can_hide(self) -> bool:
         return self._tray is not None and QSystemTrayIcon.isSystemTrayAvailable()
@@ -1301,7 +1649,14 @@ class MainWindow(QMainWindow):
         self._tray_password.setText(f"AirPlay password: {password}")
         self._tray_password.setVisible(airplay)
         self._tray_new_password.setVisible(airplay)
-        self._tray.setToolTip(f"{APP_NAME}\n{state}" + (f"\nAirPlay password: {password}" if airplay else ""))
+        self._tray_update.setText(f"Get version {self._new_version}…" if self._new_version else "")
+        self._tray_update.setVisible(self._new_version is not None)
+        tip = f"{APP_NAME}\n{state}"
+        if self._battery is not None:
+            tip += f"\niPhone battery: {self._battery.percent}%" + (", charging" if self._battery.charging else "")
+        if airplay:
+            tip += f"\nAirPlay password: {password}"
+        self._tray.setToolTip(tip)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -1316,6 +1671,7 @@ class MainWindow(QMainWindow):
         self.hide()
         if self._tray is not None and not self._settings.value(TRAY_HINT_SHOWN, False, bool):
             self._settings.setValue(TRAY_HINT_SHOWN, True)
+            self._message_opens = None
             self._tray.showMessage(
                 f"{APP_NAME} is still running",
                 "It opens when the phone starts mirroring. To quit, or to change this, right-click its icon here.",
@@ -1348,6 +1704,8 @@ class MainWindow(QMainWindow):
         """Show the window in front. Windows lets a program in the background show a window but not take
         the keyboard: a moment on top brings it to the front without taking it."""
         self._in_tray = False
+        if extra(self._settings, FOLLOW_WINDOWS):
+            self._follow_windows()  # Windows may have changed while the window was hidden
         if self.isMinimized():
             self.showNormal()
         self.show()
@@ -1382,6 +1740,11 @@ class MainWindow(QMainWindow):
             self._settings_dialog = SettingsDialog(
                 self._settings, lambda: airplay_password(self._settings), self.new_password, self.play_intro_now, self
             )
+            self._settings_dialog.extra_changed.connect(self._apply_extra)
+            self._settings_dialog.check_now.connect(self.check_for_updates_now)
+            self._settings_dialog.set_theme(self._theme)
+            self._settings_dialog.set_extra_note(HOTKEY, self._hotkey_note)
+            self._settings_dialog.set_update_status(self._update_status)
         else:
             self._settings_dialog.refresh()
         self._settings_dialog.show()
@@ -1398,7 +1761,7 @@ class MainWindow(QMainWindow):
             return
         if self._intro is not None:
             self._intro.finish()
-        self._intro = Intro(self.centralWidget())
+        self._intro = Intro(self.centralWidget(), self._theme.window, self._theme.intro_text)
         self._intro.done.connect(self._intro_done)
         self._intro.play()
 
@@ -1432,6 +1795,10 @@ class MainWindow(QMainWindow):
             return
         self._closing = True
         self._end_timer.stop()
+        self._update_timer.stop()
+        self._record_timer.stop()
+        if self._hotkey is not None:
+            self._hotkey.unregister()
         self.hide()
         if self._settings_dialog is not None:
             self._settings_dialog.close()

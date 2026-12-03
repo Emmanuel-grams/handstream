@@ -44,7 +44,7 @@ IPHONE_CAPTURE = "handstream.backends.iphone:IPhoneCapture"
 AIRPLAY = "handstream.backends.airplay:AirPlayBackend"
 SIMULATED = "handstream.backends.simulated:SimulatedPhone"
 
-_EVENTS = ("status", "connected", "stream_reset", "rotation", "clipboard", "notice", "stream_info")
+_EVENTS = ("status", "connected", "stream_reset", "rotation", "clipboard", "notice", "stream_info", "sound", "battery")
 _STOP_SECONDS = 8.0  # time for the connection process to release the phone before it is ended
 _RESTART_SECONDS = 2.0
 # The connection process exits with this when the code for the phone cannot even be loaded (a part
@@ -244,6 +244,12 @@ class RemoteBackend(PhoneBackend):
         self.options["wireless"] = enabled
         await self._call("set_wireless", enabled)
 
+    async def set_sound_tap(self, enabled: bool) -> None:
+        await self._call("set_sound_tap", enabled)
+
+    async def set_battery_reports(self, enabled: bool) -> None:
+        await self._call("set_battery_reports", enabled)
+
 
 # ---- the connection process's side --------------------------------------------------------------
 
@@ -319,6 +325,8 @@ def serve(connection: Connection, target: str, log_level: int, options: Optional
         clipboard=lambda content: send(("clipboard", content)),
         notice=lambda text: send(("notice", text)),
         stream_info=lambda info: send(("stream_info", info)),
+        sound=lambda pcm, rate: send(("sound", pcm, rate)),
+        battery=lambda level: send(("battery", level)),
     )
     backend: PhoneBackend = backend_class(events=events, **(options or {}))
     tasks: set[asyncio.Task[Any]] = set()

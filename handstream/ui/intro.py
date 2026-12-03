@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QWidget
 
 NAME = "Handstream"
 PICTURES = Path(__file__).resolve().parent.parent / "assets" / "intro"
-BACKGROUND = QColor("#0e0f12")  # the window's own
+BACKGROUND = QColor("#0e0f12")  # the window's own, in the dark theme
 # Where the waves start, in the 512 px pictures: the phone's top right corner.
 WAVE_ORIGIN = QPointF(241, 228)
 
@@ -64,8 +64,10 @@ def _smooth(k: float) -> float:
 class Intro(QWidget):
     done = Signal()
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, background: str = BACKGROUND.name(), text: tuple[str, str] = ("#ffffff", "#c9cfe4")) -> None:
         super().__init__(parent)
+        self._background = QColor(background)
+        self._text = (QColor(text[0]), QColor(text[1]))
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -160,7 +162,7 @@ class Intro(QWidget):
             | QPainter.RenderHint.TextAntialiasing
         )
         p.setOpacity(1 - away)
-        p.fillRect(self.rect(), BACKGROUND)
+        p.fillRect(self.rect(), self._background)
         w, h = self.width(), self.height()
         size = max(110.0, min(230.0, min(w, h) * 0.36))
         name_px = size * 0.23
@@ -227,8 +229,8 @@ class Intro(QWidget):
         x = at.x() - width * spread / 2
         baseline = at.y() + metrics.ascent()
         gradient = QLinearGradient(0, at.y(), 0, at.y() + metrics.height())
-        gradient.setColorAt(0, QColor("#ffffff"))
-        gradient.setColorAt(1, QColor("#c9cfe4"))
+        gradient.setColorAt(0, self._text[0])
+        gradient.setColorAt(1, self._text[1])
         for i, (ch, advance) in enumerate(zip(NAME, advances)):
             k = _out_expo(_ramp(t, 0.80 + 0.035 * i, 0.5))
             if k > 0:
