@@ -42,6 +42,7 @@ from ..core.geometry import Viewport
 from ..core.refine import TILE
 from ..core.session import Exact, Quality, Session
 from . import theme
+from .fonts import ui_font
 from .gestures import PinchGesture, ScrollGesture
 
 logger = logging.getLogger(__name__)
@@ -539,8 +540,7 @@ class VideoView(QOpenGLWidget):
             self._paint_recording(p)
         if self._toast:
             t = self._theme
-            font = QFont("Segoe UI")
-            font.setPixelSize(13)
+            font = ui_font(13)
             p.setFont(font)
             metrics = QFontMetricsF(font)
             action = f"   {self._toast_action_text}" if self._toast_action_text else ""
@@ -564,9 +564,7 @@ class VideoView(QOpenGLWidget):
     def _paint_recording(self, p: QPainter) -> None:
         """A red dot and the time, in the top left corner. On this PC only: not in the recording."""
         t = self._theme
-        font = QFont("Segoe UI")
-        font.setPixelSize(12)
-        font.setWeight(QFont.Weight.DemiBold)
+        font = ui_font(12, QFont.Weight.DemiBold)
         metrics = QFontMetricsF(font)
         box = QRectF(10, 10, metrics.horizontalAdvance(self._recording) + 34, 24)
         background = QColor(t.tip_bg)

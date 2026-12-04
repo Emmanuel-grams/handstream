@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QGuiApplication, QPalette
 
+from . import fonts
+
 DARK_NAME, LIGHT_NAME, CONTRAST_NAME = "dark", "light", "contrast"
 
 
@@ -295,7 +297,7 @@ def main_style(t: Theme) -> str:
     record_bg = t.record_bg or _faint(t.record, 0.18)
     sheet = f"""
 QMainWindow, QWidget#body {{ background: {t.window}; }}
-QWidget {{ color: {t.text}; font-family: "Segoe UI"; font-size: 13px; }}
+QWidget {{ color: {t.text}; font-family: "{fonts.family()}"; font-size: 13px; }}
 QWidget#rail {{ background: {t.panel}; border-left: 1px solid {t.line}; }}
 QWidget#strip {{ background: {t.panel}; border-top: 1px solid {t.line}; }}
 QToolButton {{ border: none; border-radius: 6px; padding: 0; background: transparent; color: {t.icon}; }}

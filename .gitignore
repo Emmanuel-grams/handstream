@@ -12,3 +12,9 @@ releases/
 *.lnk
 
 *.log
+
+# EG Tessel lives in the EG font family; build.ps1 puts it into the app (tools/bundle_font.py)
+*.ttf
+*.otf
+*.woff
+*.woff2

@@ -7,7 +7,10 @@
 # Needs: the .venv from setup.cmd, the build tools from requirements-build.lock (hash-checked, as
 # below), the UxPlay build under D:\phoneshare-tools for AirPlay mode, and Inno Setup 7 for the
 # installer. The version comes from handstream\__init__.py.
-param([switch]$AppOnly)
+#
+# The window's typeface, EG Tessel (SIL Open Font License 1.1), comes from the EG font family beside the
+# project; -Fonts names another fonts\EG-Tessel folder. Without it the app is built with Segoe UI.
+param([switch]$AppOnly, [string]$Fonts = (Join-Path (Split-Path $PSScriptRoot -Parent) "EG font family\fonts\EG-Tessel"))
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $py = "$root\.venv\Scripts\python.exe"
@@ -44,6 +47,10 @@ try {
         --exclude-module tkinter `
         "$root\run.pyw"
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
+
+    # EG Tessel next to Handstream.exe, and its licence; its files are not in the repository.
+    & $py "$root\tools\bundle_font.py" $Fonts $out
+    if ($LASTEXITCODE -ne 0) { throw "bundling EG Tessel failed" }
 
     # The built app loads every part of itself once, as it will with a phone connected
     # (handstream\selftest.py). It has no console, so it reports into a file.

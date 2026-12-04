@@ -4,7 +4,8 @@
 
 For each package in requirements.lock: its licence files, from its .dist-info, in a folder of its own.
 Then Python's own licence, PyInstaller's (its start-up program is inside Handstream.exe), and
-PACKAGES.txt, which lists each package, its exact version and its licence.
+PACKAGES.txt, which lists each package, its exact version and its licence, and the typeface, EG Tessel,
+when tools/bundle_font.py has put its licence (OFL-1.1.txt) in the folder first.
 """
 
 from __future__ import annotations
@@ -40,6 +41,15 @@ def licence_of(dist: metadata.Distribution) -> str:
     return text.splitlines()[0] if text else "see its files"
 
 
+def typeface(out: Path) -> list[str]:
+    """The notice for EG Tessel, with the copyright line from the top of its licence, if it is built in."""
+    licence = out / "OFL-1.1.txt"
+    if not licence.is_file():
+        return []
+    copyright = " ".join(licence.read_text("utf-8").split("\n\n")[0].split())
+    return ["", "The typeface inside Handstream:", f"EG Tessel  [OFL-1.1]  (OFL-1.1.txt)  {copyright}"]
+
+
 def main(out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     lines = ["The Python packages inside Handstream, each with its own licence files in the folder of its name.", ""]
@@ -63,6 +73,7 @@ def main(out: Path) -> None:
         lines.append(f"{dist.metadata['Name']} {dist.version}  [{licence_of(dist)}]")
     shutil.copy2(Path(sys.base_prefix) / "LICENSE.txt", out / "Python-LICENSE.txt")
     lines += ["", f"Python {sys.version.split()[0]}  [PSF-2.0]  (Python-LICENSE.txt)"]
+    lines += typeface(out)
     (out / "PACKAGES.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"licences of {len(locked())} packages")
 

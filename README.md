@@ -318,6 +318,10 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 The installed app leaves out `pytun_pmd3`, whose Wintun DLL carries a network driver: Handstream only
 uses pymobiledevice3's userspace tunnel, so it never needs one.
 
+The window's typeface, EG Tessel, comes from the EG font family beside the project
+(`..\EG font family\fonts\EG-Tessel`; `build.ps1 -Fonts <folder>` names another). Its files aren't in this
+repository. Without them, Handstream is built, and runs from source, with Segoe UI.
+
 The pictures: `tools\draw_concepts.py` draws the icon (with the other candidates it was chosen from, in
 `brand\`), `tools\draw_intro.py` makes the app's icon file and the intro's pictures from it, and
 `tools\screenshots.py` takes the pictures in this README with the simulated iPhone.
@@ -330,3 +334,7 @@ PhoneShare's settings.
 Handstream is free software under the GNU General Public License, version 3 or later (`LICENSE`), as
 `pymobiledevice3`, which talks to the phone, and UxPlay are GPL-3.0. The installed app carries the
 licence of every package inside it in its `licenses` and `uxplay\licenses` folders.
+
+The window's typeface, EG Tessel, is the EG family's own, under the SIL Open Font License 1.1 with
+"EG Tessel" as its Reserved Font Name. The installed app carries it in its `fonts` folder, with its
+licence as `licenses\OFL-1.1.txt`.

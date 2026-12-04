@@ -44,7 +44,7 @@ from handstream.core import passwords  # noqa: E402
 from handstream.core.session import Session  # noqa: E402
 from handstream.ui import intro as intro_module  # noqa: E402
 from handstream.ui import main_window as main_window_module  # noqa: E402
-from handstream.ui import preferences, theme, waves  # noqa: E402
+from handstream.ui import fonts, preferences, theme, waves  # noqa: E402
 from handstream.ui.main_window import MainWindow  # noqa: E402
 
 DOCS, ASSETS = ROOT / "docs", ROOT / "assets"
@@ -186,6 +186,8 @@ def side_by_side(images, height=760, gap=32, margin=40):
 
 
 def main():
+    if fonts.family() != fonts.FAMILY:  # the installed app has it; pictures in Segoe UI would show another app
+        raise SystemExit(f"{fonts.FAMILY} isn't in {fonts.folder()}, so the pictures would be in {fonts.FALLBACK}.")
     with tempfile.TemporaryDirectory() as folder:
         # the phone, with the controls; then on its own
         window = streaming_window(folder)

@@ -18,7 +18,7 @@ from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation, S
 from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen
 from PySide6.QtWidgets import QAbstractButton, QFrame, QHBoxLayout, QToolButton, QWidget
 
-from . import theme
+from . import fonts, theme
 
 ORANGE = "#ff7a3d"  # the EG accent
 INK = "#17120f"  # words on orange
@@ -130,7 +130,7 @@ def tokens(t: theme.Theme) -> Tokens:
 
 _SHEET = """
 QDialog, QWidget#page { background: @window; }
-QWidget { color: @text; font-family: "Segoe UI"; font-size: 13px; }
+QWidget { color: @text; font-family: "@font"; font-size: 13px; }
 QToolTip { background: @raised; color: @text; border: none; padding: 5px 8px; }
 QScrollArea { background: transparent; border: none; }
 QScrollBar:vertical { width: 12px; background: transparent; margin: 0; }
@@ -183,7 +183,7 @@ def style_sheet(k: Tokens) -> str:
         "@segment": k.pressed if k.contrast else blend(k.field, k.text, 0.13 if k.dark else 0.10),
         "@scrollHover": alpha(k.text, 0.34), "@scroll": alpha(k.text, 0.18),
     }
-    sheet = _SHEET + (_CONTRAST_EXTRA if k.contrast else "")
+    sheet = (_SHEET + (_CONTRAST_EXTRA if k.contrast else "")).replace("@font", fonts.family())
     for name in sorted(values, key=len, reverse=True):  # @text2 before @text
         sheet = sheet.replace(name, _css(values[name]))
     return sheet

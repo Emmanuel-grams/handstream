@@ -14,6 +14,8 @@ from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPointF, Qt, QVariantA
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPixmap, QRadialGradient
 from PySide6.QtWidgets import QWidget
 
+from .fonts import ui_font
+
 NAME = "Handstream"
 PICTURES = Path(__file__).resolve().parent.parent / "assets" / "intro"
 BACKGROUND = QColor("#151517")  # the window's own, in the dark theme
@@ -77,9 +79,7 @@ class Intro(QWidget):
         self._out_from: Optional[float] = None  # when a quick end began
         self._ended = False
         self._focus: Optional[QWidget] = None
-        font = QFont("Segoe UI")
-        font.setWeight(QFont.Weight.Light)
-        self._font = font
+        self._font = ui_font(weight=QFont.Weight.Light)
         self._animation = QVariantAnimation(self)
         self._animation.setStartValue(0.0)
         self._animation.setEndValue(TOTAL)

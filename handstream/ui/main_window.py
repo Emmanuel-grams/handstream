@@ -70,6 +70,7 @@ from ..core.hotkey import GlobalHotkey
 from ..core.session import Exact, Quality, Session, Stats
 from ..core.updates import UpdateChecker, due, is_newer, release_page
 from . import theme
+from .fonts import ui_font, use_everywhere
 from .preferences import (
     APP_NAME,
     BATTERY,
@@ -288,9 +289,7 @@ class Glyph(QIconEngine):
         else:
             colour = self.REST
         if self._letters:
-            font = QFont("Segoe UI")
-            font.setPixelSize(max(1, round(rect.height() * 0.78)))
-            font.setWeight(QFont.Weight.DemiBold)
+            font = ui_font(max(1, round(rect.height() * 0.78)), QFont.Weight.DemiBold)
         else:
             font = QFont(icon_font())
             font.setPixelSize(max(1, min(rect.width(), rect.height())))
@@ -415,6 +414,7 @@ class MainWindow(QMainWindow):
         update_checker: Optional[Any] = None,
     ) -> None:
         super().__init__()
+        use_everywhere(QGuiApplication.instance())  # EG Tessel, for what no style sheet reaches too
         self._modes = modes  # mode name -> (main connection, capture connection) factories
         self._demo = demo
         # The system clipboard, unless a test hands in its own.
