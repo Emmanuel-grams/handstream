@@ -56,6 +56,7 @@ EXTRAS = {
     UPDATES: True,
 }
 HOTKEY_TEXT = "Ctrl+Alt+H"
+CHECK_NOW = "Check now"
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -191,8 +192,8 @@ _EXTRAS_SHOWN = (
     (
         UPDATES,
         "Tell me when there is a new version",
-        f"Once a day the installed {APP_NAME} asks GitHub for the newest version's number. Nothing else is "
-        "sent, and nothing is downloaded: it only tells you.",
+        f"Once a day the installed {APP_NAME} asks GitHub for the newest version's number, and nothing else. "
+        "When there is one, Update now downloads it from GitHub, checks it and installs it.",
     ),
 )
 
@@ -211,6 +212,7 @@ class SettingsDialog(QDialog):
 
     extra_changed = Signal(str, bool)  # key, on
     check_now = Signal()
+    update_now = Signal()
     waves_changed = Signal()
 
     def __init__(
@@ -227,6 +229,7 @@ class SettingsDialog(QDialog):
         self._new_password = new_password
         self._tokens = eg.tokens(theme.DARK)
         self._update_text = ""
+        self._update_button_updates = False  # the button says Check now; else Update now or Install now
         # Asks for a colour; a test hands in its own. An invalid colour: the choice was cancelled.
         self.pick_colour: Callable[[QColor, str], QColor] = lambda initial, title: QColorDialog.getColor(
             initial, self, title
@@ -402,7 +405,7 @@ class SettingsDialog(QDialog):
             toggle = switch(extra(settings, key), lambda on, k=key: self._on_extra(k, on))
             self.extra_boxes[key] = toggle
             if key == UPDATES:
-                self.check_button = button("Check now", self.check_now.emit)
+                self.check_button = button(CHECK_NOW, self._on_update_button)
                 note, words = row(cards, text, about, self.check_button, toggle)
                 self.update_status = _label("", "caption", wrap=True)
                 self.update_status.setOpenExternalLinks(True)
@@ -516,11 +519,18 @@ class SettingsDialog(QDialog):
         label.setText(text or default)
         label.setVisible(bool(text or default))
 
-    def set_update_status(self, text: str) -> None:
-        """What the last check found. May hold a link (rich text)."""
+    def set_update_status(self, text: str, button: str = "", busy: bool = False) -> None:
+        """What the last check found, or how the update is going. May hold a link (rich text). The
+        button checks, unless it is given other words (Update now, Install now): then it updates."""
         self._update_text = text
         self.update_status.setText(eg.links(text, self._tokens))
         self.update_status.setVisible(bool(text))
+        self._update_button_updates = bool(button)
+        self.check_button.setText(button or CHECK_NOW)
+        self.check_button.setEnabled(not busy)
+
+    def _on_update_button(self) -> None:
+        (self.update_now if self._update_button_updates else self.check_now).emit()
 
     def set_theme(self, t: theme.Theme) -> None:
         """EG's dark or light colours, or Windows' high contrast ones."""
@@ -554,6 +564,7 @@ class SettingsDialog(QDialog):
 __all__ = [
     "APP_NAME",
     "BATTERY",
+    "CHECK_NOW",
     "EXTRAS",
     "FOLLOW_WINDOWS",
     "HOTKEY",

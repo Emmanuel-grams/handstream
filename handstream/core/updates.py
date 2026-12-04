@@ -1,22 +1,32 @@
-"""Telling an installed copy that there is a new version.
+"""A new version: telling an installed copy that it is there, and installing it when asked.
 
 Once a day it asks GitHub one thing: where the project's "latest release" page leads. The answer is a
-page whose address ends in the newest version's number. Nothing about this PC or the phone is sent,
-nothing is downloaded, and nothing is installed: the window only says that the new version is there.
+page whose address ends in the newest version's number. Nothing about this PC or the phone is sent and
+nothing is downloaded: the window only says that the new version is there.
+
+Only when the user asks for the update does it ask GitHub about that version's installer, download it
+from the release and check it against the size and SHA-256 fingerprint GitHub gives for it. Only an
+installer that matches both is started. It installs over this copy and opens it again.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import os
 import re
+import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Optional
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QStandardPaths, Signal
 
 from .. import __version__
 
@@ -24,8 +34,22 @@ logger = logging.getLogger(__name__)
 
 RELEASES = "https://github.com/Emmanuel-grams/handstream/releases"
 LATEST = RELEASES + "/latest"
+API = "https://api.github.com/repos/Emmanuel-grams/handstream"
 CHECK_EVERY = 24 * 3600  # seconds
 _REDIRECTS = (301, 302, 303, 307, 308)
+# Where GitHub keeps a release's files. A download is followed only to these, and only over HTTPS.
+DOWNLOAD_HOSTS = frozenset({"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"})
+_MOST = 1 << 30  # bytes; an installer is about 120 MB
+_ANSWER_MOST = 1 << 20  # bytes of GitHub's answer about a release
+_CHUNK = 1 << 16
+
+
+class UpdateError(Exception):
+    """Something about the update is not as it should be. The message is in words for the window."""
+
+
+class UpdateCancelled(Exception):
+    pass
 
 
 def parse_version(text: str) -> Optional[tuple[int, ...]]:
@@ -45,6 +69,18 @@ def release_page(version: str) -> str:
     return f"{RELEASES}/tag/v{version}"
 
 
+def installer_name(version: str) -> str:
+    return f"Handstream-Setup-{version}.exe"
+
+
+def installer_url(version: str) -> str:
+    return f"{RELEASES}/download/v{version}/{installer_name(version)}"
+
+
+def _agent() -> dict[str, str]:
+    return {"User-Agent": f"Handstream/{__version__}"}
+
+
 class _Stay(urllib.request.HTTPRedirectHandler):
     """Don't follow the redirect: where it points is the answer."""
 
@@ -52,9 +88,22 @@ class _Stay(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _GitHubOnly(urllib.request.HTTPRedirectHandler):
+    """A download goes from the release's address to GitHub's file servers. Anywhere else, or
+    without HTTPS, and it stops."""
+
+    max_redirections = 4
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        address = urlparse(newurl)
+        if address.scheme != "https" or address.hostname not in DOWNLOAD_HOSTS:
+            raise UpdateError(f"GitHub sent the download somewhere unexpected ({address.hostname}), so it stopped.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def latest_version(timeout: float = 10.0) -> str:
     """The newest released version's number, as GitHub says. Raises when it can't be found out."""
-    request = urllib.request.Request(LATEST, method="HEAD", headers={"User-Agent": f"Handstream/{__version__}"})
+    request = urllib.request.Request(LATEST, method="HEAD", headers=_agent())
     try:
         with urllib.request.build_opener(_Stay).open(request, timeout=timeout) as response:
             location = response.headers.get("Location")
@@ -74,6 +123,129 @@ def latest_version(timeout: float = 10.0) -> str:
 def due(last_check: float, now: Optional[float] = None) -> bool:
     now = time.time() if now is None else now
     return not 0 <= now - last_check < CHECK_EVERY
+
+
+@dataclass(frozen=True)
+class Installer:
+    """A version's installer, as GitHub describes it."""
+
+    version: str
+    url: str
+    size: int  # bytes
+    sha256: str  # hex
+
+
+def find_installer(version: str, timeout: float = 15.0) -> Installer:
+    """Ask GitHub about the version's release: its installer's size and SHA-256. Raises UpdateError
+    when the release isn't a finished, public one with exactly the installer expected."""
+    if parse_version(version) is None:
+        raise UpdateError(f"{version} is not a version number.")
+    request = urllib.request.Request(
+        f"{API}/releases/tags/v{version}",
+        headers={**_agent(), "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+    )
+    try:
+        with urllib.request.build_opener(_Stay).open(request, timeout=timeout) as response:
+            answer = response.read(_ANSWER_MOST + 1)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise UpdateError(f"GitHub has no release {version}.") from error
+        raise
+    if len(answer) > _ANSWER_MOST:
+        raise UpdateError("GitHub's answer about the release was far too long.")
+    try:
+        release = json.loads(answer)
+    except ValueError as error:
+        raise UpdateError("GitHub's answer about the release could not be read.") from error
+    if not isinstance(release, dict) or release.get("tag_name") != f"v{version}":
+        raise UpdateError(f"GitHub answered about another release than {version}.")
+    if release.get("draft") or release.get("prerelease"):
+        raise UpdateError(f"Version {version} is not finished yet.")
+    name = installer_name(version)
+    asset = next((a for a in release.get("assets") or () if isinstance(a, dict) and a.get("name") == name), None)
+    if asset is None:
+        raise UpdateError(f"The release has no {name}.")
+    if asset.get("state") != "uploaded" or asset.get("browser_download_url") != installer_url(version):
+        raise UpdateError(f"{name} is not in its usual place on GitHub.")
+    size = asset.get("size")
+    if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= _MOST:
+        raise UpdateError(f"GitHub gives {name} an unlikely size.")
+    match = re.fullmatch(r"sha256:([0-9a-f]{64})", str(asset.get("digest") or ""))
+    if match is None:
+        raise UpdateError(f"GitHub gives no SHA-256 fingerprint for {name}, so it can't be checked.")
+    return Installer(version, installer_url(version), size, match.group(1))
+
+
+def download(
+    installer: Installer,
+    folder: Path,
+    progress: Optional[Callable[[int, int], None]] = None,
+    cancelled: Callable[[], bool] = lambda: False,
+    timeout: float = 30.0,
+) -> Path:
+    """Download the installer into the folder, and keep it only if it has the size and SHA-256
+    GitHub gave. Returns where it is."""
+    if urlparse(installer.url).hostname != "github.com" or not installer.url.startswith("https://"):
+        raise UpdateError("The installer's address is not GitHub's.")
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / installer_name(installer.version)
+    part = target.with_name(target.name + ".part")
+    fingerprint = hashlib.sha256()
+    done = 0
+    request = urllib.request.Request(installer.url, headers=_agent())
+    try:
+        with urllib.request.build_opener(_GitHubOnly).open(request, timeout=timeout) as response, part.open("wb") as out:
+            while True:
+                if cancelled():
+                    raise UpdateCancelled()
+                chunk = response.read(_CHUNK)
+                if not chunk:
+                    break
+                done += len(chunk)
+                if done > installer.size:
+                    raise UpdateError("The download was bigger than GitHub said, so it was thrown away.")
+                fingerprint.update(chunk)
+                out.write(chunk)
+                if progress is not None:
+                    progress(done, installer.size)
+        if done != installer.size:
+            raise UpdateError("The download stopped before the end.")
+        if fingerprint.hexdigest() != installer.sha256:
+            raise UpdateError("The download didn't match GitHub's fingerprint for it, so it was thrown away.")
+        os.replace(part, target)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    logger.info("downloaded and checked %s (%d bytes, SHA-256 %s)", target.name, done, installer.sha256)
+    return target
+
+
+def run_installer(path: Path, in_tray: bool) -> None:
+    """Start the installer on its own; it needs nothing more from this app. It is silent: only its
+    progress shows. It closes this app if it is still running, installs over it in the same place and
+    for the same users, keeps the shortcuts chosen before, and opens it again as it was: in the
+    notification area or with its window (/RELAUNCH, installer/Handstream.iss)."""
+    subprocess.Popen(
+        [str(path), "/SILENT", "/NORESTART", "/SP-", f"/RELAUNCH={'tray' if in_tray else 'window'}"],
+        cwd=str(path.parent),
+        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+        close_fds=True,
+    )
+    logger.info("started %s", path.name)
+
+
+def updates_folder() -> Path:
+    """Where installers are downloaded: beside the log, in %LOCALAPPDATA%\\Handstream\\updates."""
+    return Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)) / "updates"
+
+
+def remove_installers(folder: Path) -> None:
+    """Earlier downloads go. One that is still running stays until next time."""
+    for path in folder.glob("Handstream-Setup-*"):
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 class UpdateChecker(QObject):
@@ -109,4 +281,109 @@ class UpdateChecker(QObject):
         self.finished.emit(latest)
 
 
-__all__ = ["CHECK_EVERY", "RELEASES", "UpdateChecker", "due", "is_newer", "latest_version", "parse_version", "release_page"]
+class UpdateDownloader(QObject):
+    """Finds and downloads a version's installer on a thread of its own. ``finished`` brings the
+    checked installer's path; ``failed`` says in words what went wrong."""
+
+    progress = Signal(int, int)  # bytes so far, of
+    finished = Signal(object)  # Path
+    failed = Signal(str)
+
+    def __init__(self, find=find_installer, fetch=download, folder: Optional[Path] = None) -> None:  # type: ignore[no-untyped-def]
+        super().__init__()
+        self._find, self._fetch = find, fetch
+        self._folder = folder
+        self._busy = False
+        self._cancel = threading.Event()
+
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
+    def start(self, version: str) -> bool:
+        """Start downloading. False if it is already downloading."""
+        if self._busy:
+            return False
+        self._busy = True
+        self._cancel.clear()
+        threading.Thread(target=self._run, args=(version,), name="update-download", daemon=True).start()
+        return True
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    @property
+    def folder(self) -> Path:
+        return self._folder if self._folder is not None else updates_folder()
+
+    def clean_up(self) -> None:
+        """The installers downloaded earlier go."""
+        if not self._busy:
+            remove_installers(self.folder)
+
+    def _run(self, version: str) -> None:
+        folder = self.folder
+        shown = -1
+
+        def report(done: int, size: int) -> None:
+            nonlocal shown
+            percent = done * 100 // size
+            if percent != shown:  # at most a hundred times
+                shown = percent
+                self.progress.emit(done, size)
+
+        try:
+            remove_installers(folder)
+            installer = self._find(version)
+            path = self._fetch(installer, folder, report, self._cancel.is_set)
+        except UpdateCancelled:
+            logger.info("the download of %s was cancelled", version)
+            self._busy = False
+            return
+        except UpdateError as exc:
+            logger.warning("update to %s: %s", version, exc)
+            self._busy = False
+            self.failed.emit(str(exc))
+            return
+        except Exception as exc:  # the network, the disk
+            logger.warning("update to %s: %s: %s", version, type(exc).__name__, exc)
+            self._busy = False
+            self.failed.emit(_in_words(exc))
+            return
+        self._busy = False
+        self.finished.emit(path)
+
+
+def _in_words(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"GitHub answered {exc.code} {exc.reason}."
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return "GitHub couldn't be reached just now."
+    if isinstance(exc, OSError):
+        return f"The installer couldn't be saved: {exc.strerror or exc}."
+    return f"{type(exc).__name__}: {exc}"
+
+
+__all__ = [
+    "API",
+    "CHECK_EVERY",
+    "DOWNLOAD_HOSTS",
+    "Installer",
+    "RELEASES",
+    "UpdateCancelled",
+    "UpdateChecker",
+    "UpdateDownloader",
+    "UpdateError",
+    "download",
+    "due",
+    "find_installer",
+    "installer_name",
+    "installer_url",
+    "is_newer",
+    "latest_version",
+    "parse_version",
+    "release_page",
+    "remove_installers",
+    "run_installer",
+    "updates_folder",
+]

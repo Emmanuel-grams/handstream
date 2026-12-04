@@ -172,8 +172,11 @@ In the settings, under **Extras**. Each one is off until you turn it on, except 
   off, Handstream stays dark.
 - **Tell me when there is a new version** (on). Once a day the installed app asks GitHub for the newest
   version's number (see [Safety](#safety)). A new version is announced once, in a message, and stays
-  in the settings and in the notification area's menu, with a link to its page. **Check now** asks at
-  once. Nothing is downloaded or installed: that stays your choice.
+  on the connect page, in the settings and in the notification area's menu. **Check now** asks at
+  once. **Update now** downloads the new installer from GitHub, checks it, closes Handstream, installs
+  over it and opens it again as it was, keeping your settings and shortcuts. While the phone is
+  mirroring, it waits for you to click **Install now**. Nothing is downloaded or installed until you
+  click: that stays your choice.
 
 ## What "lossless" means here
 
@@ -272,6 +275,12 @@ through.
   points to the newest release. It says only `Handstream/<version>` about itself, sends nothing about
   the PC or the phone, follows nothing and downloads nothing. GitHub sees the PC's internet address, as
   any website does. A copy run from its source code never asks by itself.
+- **Update now downloads only from the release on GitHub, and checks it first.** It asks GitHub's API
+  about that version's release, downloads `Handstream-Setup-<version>.exe` from it over HTTPS
+  (following only GitHub's own file servers) into `%LOCALAPPDATA%\Handstream\updates`, and starts it
+  only if it has exactly the size and SHA-256 fingerprint GitHub gives for it; otherwise it is thrown
+  away. The installer runs as your user, as when you install by hand, and earlier downloads are
+  removed.
 - **Recordings and screenshots stay on this PC**, in `Videos\Handstream` and `Pictures\Handstream`.
 - **Ctrl+Alt+H (an extra) is Windows' own shortcut service:** Windows tells Handstream when those keys
   are pressed. Nothing watches the keyboard.

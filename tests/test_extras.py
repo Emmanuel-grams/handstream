@@ -4,6 +4,7 @@ the real window, against the simulated iPhone."""
 import ctypes
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -19,7 +20,9 @@ from handstream.backends.base import BatteryLevel, Capability, Phase
 from handstream.backends import simulated
 from handstream.core import hotkey
 from handstream.core.session import Session
-from handstream.core.updates import UpdateChecker
+from handstream import __version__
+from handstream.core import updates
+from handstream.core.updates import UpdateChecker, UpdateDownloader
 from handstream.ui import main_window, preferences, theme
 from handstream.ui.preferences import (
     BATTERY,
@@ -61,6 +64,10 @@ class ExtrasTests(unittest.TestCase):
         self.asked: list[str] = []
         self.answers: list[Optional[str]] = []
         self.window: Optional[MainWindow] = None
+        self.downloads: list[str] = []
+        self.download_problem: Optional[Exception] = None
+        self.go_on = threading.Event()  # the download waits halfway for this
+        self.installers: list[tuple[str, bool]] = []
 
     def tearDown(self) -> None:
         if self.window is not None:
@@ -77,11 +84,36 @@ class ExtrasTests(unittest.TestCase):
             raise OSError("no network")
         return answer
 
+    def find_installer(self, version: str) -> updates.Installer:
+        return updates.Installer(version, updates.installer_url(version), 1000, "0" * 64)
+
+    def download(self, installer, folder, progress, cancelled) -> Path:  # type: ignore[no-untyped-def]
+        """GitHub's installer, as far as the window can tell."""
+        self.downloads.append(installer.version)
+        progress(500, 1000)
+        self.go_on.wait(5)
+        if self.download_problem is not None:
+            raise self.download_problem
+        progress(1000, 1000)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / updates.installer_name(installer.version)
+        path.write_bytes(b"MZ")
+        return path
+
+    def make_window(self) -> MainWindow:
+        self.session = Session(lambda events: simulated.SimulatedPhone(events=events))
+        downloader = UpdateDownloader(self.find_installer, self.download, Path(self.folder.name) / "updates")
+        self.window = MainWindow(
+            self.session, self.settings, self.clipboard, update_checker=UpdateChecker(self.ask_github), update_downloader=downloader
+        )
+        self.window._run_installer = lambda path, in_tray: self.installers.append((path.name, in_tray))
+        self.view = self.window.view
+        return self.window
+
     def open(self, **extras: bool) -> MainWindow:
         for key, on in extras.items():
             self.settings.setValue(key, on)
-        self.session = Session(lambda events: simulated.SimulatedPhone(events=events))
-        self.window = MainWindow(self.session, self.settings, self.clipboard, update_checker=UpdateChecker(self.ask_github))
+        self.make_window()
         self.window.show()
         self.session.start()
         self.view = self.window.view
@@ -388,6 +420,109 @@ class ExtrasTests(unittest.TestCase):
         window._check_for_updates_if_due()
         self.pump(0.2)
         self.assertEqual(len(self.asked), 2)  # off: never asks
+
+
+    # ---- updating ----
+
+    def find_new_version(self, window: MainWindow) -> preferences.SettingsDialog:
+        window.installs_updates = True  # as when installed
+        window.show_settings()
+        dialog = window._settings_dialog
+        self.answers = ["99.0.0"]
+        dialog.check_button.click()
+        self.until(lambda: dialog.check_button.text() == "Update now", what="a new version")
+        return dialog
+
+    def test_update_now_downloads_checks_and_installs(self) -> None:
+        window = self.make_window()
+        window.show()  # on the connect page: nothing is mirroring
+        dialog = self.find_new_version(window)
+        self.assertIn("Version 99.0.0 is out", dialog.update_status.text())
+        self.assertIn('href="https://github.com/Emmanuel-grams/handstream/releases/tag/v99.0.0"', dialog.update_status.text())
+        page = window._setup
+        self.assertEqual((page.update_text.text(), page.update_button.text()), ("Version 99.0.0 is out.", "Update now"))
+        self.assertTrue(page.update_line.isVisible() and page.update_button.isVisible())
+
+        dialog.check_button.click()
+        self.until(lambda: "Downloading version 99.0.0: 50%" in dialog.update_status.text(), what="the download")
+        self.assertFalse(dialog.check_button.isEnabled())
+        self.assertEqual(page.update_text.text(), "Downloading version 99.0.0: 50%")
+        self.assertFalse(page.update_button.isVisible())
+        self.assertEqual(self.installers, [])
+        self.go_on.set()
+        self.until(lambda: self.installers, what="the installer")
+        self.assertEqual(self.downloads, ["99.0.0"])
+        self.assertEqual(self.installers, [("Handstream-Setup-99.0.0.exe", False)])  # opens again with its window
+        self.assertEqual(self.settings.value(main_window.UPDATE_INSTALLING), "99.0.0")
+        self.until(lambda: not window.isVisible(), what="the app closing")
+
+    def test_mirroring_waits_for_the_users_go(self) -> None:
+        window = self.open()  # mirroring
+        self.find_new_version(window)._settings_dialog = None
+        self.go_on.set()
+        window.update_now()
+        self.until(lambda: "is ready to install" in self.view._toast, what="being asked")
+        self.pump(0.2)
+        self.assertEqual(self.installers, [])
+        self.assertEqual(window._settings_dialog.check_button.text(), "Install now")
+        self.view._toast_action()  # Install
+        self.assertEqual(self.installers, [("Handstream-Setup-99.0.0.exe", False)])
+
+    def test_a_failed_download_says_why_and_can_be_tried_again(self) -> None:
+        window = self.make_window()
+        window.show()
+        dialog = self.find_new_version(window)
+        problem = "The download didn't match GitHub's fingerprint for it, so it was thrown away."
+        self.download_problem = updates.UpdateError(problem)
+        self.go_on.set()
+        dialog.check_button.click()
+        self.until(lambda: dialog.check_button.text() == "Try again", what="the failure")
+        self.assertIn(f"The update didn't download. {problem}", dialog.update_status.text())
+        self.assertIn("releases/tag/v99.0.0", dialog.update_status.text())  # GitHub's page, as a way round
+        self.assertEqual(window._setup.update_text.text(), f"The update to version 99.0.0 didn't download. {problem}")
+        self.assertEqual(self.installers, [])
+        self.download_problem = None
+        window._setup.update_button.click()  # Try again, on the connect page
+        self.until(lambda: self.installers, what="the installer")
+        self.assertEqual(self.downloads, ["99.0.0", "99.0.0"])
+
+    def test_turning_it_off_stops_the_download(self) -> None:
+        window = self.make_window()
+        window.show()
+        dialog = self.find_new_version(window)
+        dialog.check_button.click()
+        self.until(lambda: self.downloads)
+        dialog.extra_boxes[UPDATES].setChecked(False)
+        self.go_on.set()
+        self.pump(0.3)
+        self.assertEqual(self.installers, [])
+        self.assertFalse(window._setup.update_line.isVisible())
+        self.assertEqual(dialog.check_button.text(), "Check now")
+
+    def test_a_copy_from_source_only_opens_the_page(self) -> None:
+        window = self.make_window()
+        window.show()
+        window._on_update_result("99.0.0")
+        self.assertEqual(window._setup.update_button.text(), "Get it from GitHub")
+        with mock.patch.object(main_window.QDesktopServices, "openUrl") as open_url:
+            window._setup.update_button.click()
+        self.assertEqual(open_url.call_args.args[0].toString(), "https://github.com/Emmanuel-grams/handstream/releases/tag/v99.0.0")
+        self.assertEqual(self.downloads, [])
+
+    def test_after_an_update(self) -> None:
+        self.settings.setValue(main_window.UPDATE_INSTALLING, __version__)
+        window = self.make_window()
+        window.show()
+        self.until(lambda: window._setup.update_text.text() == f"Handstream is updated to version {__version__}.")
+        self.assertIsNone(self.settings.value(main_window.UPDATE_INSTALLING))
+        window.close()
+        self.pump(0.05)
+
+        self.settings.setValue(main_window.UPDATE_INSTALLING, "99.0.0")  # the installer stopped
+        window = self.make_window()
+        window.show()
+        self.until(lambda: "Handstream 99.0.0 wasn't installed" in window._setup.update_text.text())
+        self.assertIsNone(self.settings.value(main_window.UPDATE_INSTALLING))
 
 
 if __name__ == "__main__":

@@ -75,6 +75,10 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; An update from inside the app (handstream\core\updates.py) runs Setup with /SILENT and /RELAUNCH=window
+; or /RELAUNCH=tray: the app it closed opens again as it was.
+Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: Relaunch('window')
+Filename: "{app}\{#AppExe}"; Parameters: "--tray"; Flags: nowait runasoriginaluser; Check: Relaunch('tray')
 
 [Registry]
 ; "Start with Windows" (in the app's settings) is one value under the user's own Run key: it goes with the app.
@@ -83,3 +87,11 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [UninstallDelete]
 ; GStreamer's list of the receiver's plugins, rebuilt whenever it is missing. Settings and the log stay.
 Type: files; Name: "{localappdata}\Handstream\gstreamer-registry.bin"
+; installers the app downloaded to update itself
+Type: filesandordirs; Name: "{localappdata}\Handstream\updates"
+
+[Code]
+function Relaunch(How: String): Boolean;
+begin
+  Result := WizardSilent and (CompareText(ExpandConstant('{param:RELAUNCH|}'), How) = 0);
+end;

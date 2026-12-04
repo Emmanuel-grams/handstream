@@ -68,7 +68,14 @@ from ..backends.base import BatteryLevel, Button, Capability, ClipboardContent, 
 from ..core import keymap, ocr
 from ..core.hotkey import GlobalHotkey
 from ..core.session import Exact, Quality, Session, Stats
-from ..core.updates import UpdateChecker, due, is_newer, release_page
+from ..core.updates import (
+    UpdateChecker,
+    UpdateDownloader,
+    due,
+    is_newer,
+    release_page,
+    run_installer,
+)
 from . import theme, title_row
 from .fonts import ui_font, use_everywhere
 from .preferences import (
@@ -132,7 +139,10 @@ WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED = 0x001A, 0x0015, 0x031A
 LOW_BATTERY = 20  # percent: at or below this, one warning, until it is charged again
 RECORD_GLYPH = 0xE7C8
 UPDATE_CHECKED_AT, UPDATE_TOLD = "update_checked_at", "update_told"
+UPDATE_INSTALLING = "update_installing"  # the version whose installer closed the app, until it opens again
 _FIRST_UPDATE_CHECK_MS = 10_000  # after starting, so starting stays quick
+_UPDATED_NOTE_MS = 15_000  # how long the connect page says the update is in
+_CLEAN_UP_MS = 60_000  # after an update, when its installer has surely finished
 
 
 def battery_glyph(level: BatteryLevel) -> int:
@@ -326,6 +336,7 @@ SETTINGS_GLYPH = 0xE713
 class SetupPage(QWidget):
     action = Signal()
     switch_mode = Signal()
+    update_now = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -344,6 +355,21 @@ class SetupPage(QWidget):
         self._switch = QPushButton(objectName="link")
         self._switch.setCursor(Qt.CursorShape.PointingHandCursor)
         self._switch.clicked.connect(self.switch_mode)
+        # A new version, and how its update is going: under everything else, until there is none.
+        self.update_line = QWidget()
+        lines = QVBoxLayout(self.update_line)
+        lines.setContentsMargins(0, 6, 0, 0)
+        lines.setSpacing(0)
+        self.update_text = QLabel(objectName="muted", wordWrap=True)
+        self.update_button = QPushButton(objectName="link")
+        self.update_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_button.clicked.connect(self.update_now)
+        policy = self.update_button.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)  # the page stays put while the link comes and goes
+        self.update_button.setSizePolicy(policy)
+        lines.addWidget(self.update_text)
+        lines.addWidget(self.update_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.update_line.hide()
         # The words sit in a column of their own, at most 440 wide, in the middle of the page. Being
         # a widget, the column is measured at the width it is drawn at, so no line is ever cut off.
         box = QWidget()
@@ -351,7 +377,7 @@ class SetupPage(QWidget):
         column = QVBoxLayout(box)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(14)
-        for widget in (self._title, self._text, self._button, self._note, self._switch):
+        for widget in (self._title, self._text, self._button, self._note, self._switch, self.update_line):
             align = Qt.AlignmentFlag.AlignLeft if widget in (self._button, self._switch) else Qt.AlignmentFlag(0)
             column.addWidget(widget, 0, align)
         row = QHBoxLayout()
@@ -375,6 +401,13 @@ class SetupPage(QWidget):
     def set_switch_text(self, text: str) -> None:
         self._switch.setText(text)
         self._switch.setVisible(bool(text))
+
+    def show_update(self, text: str, button: str = "") -> None:
+        """A word about a new version, and what a click on the link below it does; nothing hides it."""
+        self.update_text.setText(text)
+        self.update_button.setText(button)
+        self.update_button.setVisible(bool(button))
+        self.update_line.setVisible(bool(text))
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
@@ -402,6 +435,7 @@ class MainWindow(QMainWindow):
         tray: bool = False,
         demo: bool = False,
         update_checker: Optional[Any] = None,
+        update_downloader: Optional[Any] = None,
     ) -> None:
         super().__init__()
         use_everywhere(QGuiApplication.instance())  # EG Tessel, for what no style sheet reaches too
@@ -437,14 +471,24 @@ class MainWindow(QMainWindow):
         self._hotkey: Optional[GlobalHotkey] = None
         self._hotkey_note = ""
         self._recording_problem = ""
-        self._message_opens: Optional[str] = None  # a click on the notification opens this page
+        self._message_action: Optional[Callable[[], None]] = None  # what a click on the notification does
         # A new version: asked about once a day, by the installed app only (a copy run from its source
         # code is a developer's, kept up to date with git). Check now in the settings works in both.
         self.auto_update_checks = bool(getattr(sys, "frozen", False))
         self._updates = update_checker if update_checker is not None else UpdateChecker()
         self._update_asked = False
-        self._update_status = ""
+        self._update_status = ""  # what the last check said
         self._new_version: Optional[str] = None
+        # Update now downloads the new version's installer, checks it and starts it; then the app
+        # closes, and the installer opens it again. Only an installed copy installs; one run from its
+        # source code opens the release's page instead.
+        self.installs_updates = bool(getattr(sys, "frozen", False))
+        self._downloader = update_downloader if update_downloader is not None else UpdateDownloader()
+        self._run_installer = run_installer  # a test hands in its own
+        self._update_progress: Optional[int] = None  # percent, while downloading
+        self._update_ready: Optional[Path] = None  # the downloaded and checked installer
+        self._update_error = ""
+        self._updated_note = ""  # the update that was just installed, for a moment
         self.setWindowTitle(APP_NAME)
 
         self.view = VideoView(session)
@@ -510,6 +554,10 @@ class MainWindow(QMainWindow):
         session.recording_finished.connect(self._on_recording_finished)
         session.recording_failed.connect(self._on_recording_failed)
         self._updates.finished.connect(self._on_update_result)
+        self._downloader.progress.connect(self._on_update_progress)
+        self._downloader.finished.connect(self._on_update_downloaded)
+        self._downloader.failed.connect(self._on_update_failed)
+        self._setup.update_now.connect(self.update_now)
         self._update_timer = QTimer(self, interval=3600 * 1000)  # whether a day has passed, each hour
         self._update_timer.timeout.connect(self._check_for_updates_if_due)
         self._theme_timer = QTimer(self, singleShot=True, interval=300)  # Windows sends a few at once
@@ -540,6 +588,7 @@ class MainWindow(QMainWindow):
             if key != FOLLOW_WINDOWS:  # done just above
                 self._apply_extra(key, extra(settings, key), starting=True)
         self._update_tray()
+        QTimer.singleShot(0, self._after_update)
 
     # ---- building -----------------------------------------------------------------------------
 
@@ -998,7 +1047,7 @@ class MainWindow(QMainWindow):
             self._restart(AIRPLAY_MODE)
         self._update_tray()
         if self._tray is not None and not self.isVisible():
-            self._message_opens = None
+            self._message_action = None
             self._tray.showMessage(
                 "New AirPlay password", f"{password}. Phones that knew the old one ask for this one.", app_icon()
             )
@@ -1588,13 +1637,14 @@ class MainWindow(QMainWindow):
                 widget.setAccessibleName(tip)
         self._update_tray()
 
-    def _tell(self, title: str, text: str, opens: Optional[str] = None) -> None:
-        """Something worth knowing: in the window when it shows, else from the notification area."""
+    def _tell(self, title: str, text: str, action: Optional[Callable[[], None]] = None, action_text: str = "") -> None:
+        """Something worth knowing: in the window when it shows, else from the notification area. A
+        click on it does the action, if there is one."""
         if self._tray is not None and (not self.isVisible() or self._in_tray):
-            self._message_opens = opens
+            self._message_action = action
             self._tray.showMessage(title, text, app_icon())
-        elif opens is not None:
-            self._toast(title, lambda: QDesktopServices.openUrl(QUrl(opens)), "Open")
+        elif action is not None:
+            self._toast(title, action, action_text)
         else:
             self._toast(f"{title}. {text}")
 
@@ -1603,9 +1653,9 @@ class MainWindow(QMainWindow):
     def _apply_updates(self, on: bool, starting: bool = False) -> None:
         if not on:
             self._update_timer.stop()
-            self._new_version = None
+            self._downloader.cancel()
+            self._forget_update()
             self._set_update_status("")
-            self._update_tray()
             return
         if self.auto_update_checks:
             self._update_timer.start()
@@ -1641,29 +1691,166 @@ class MainWindow(QMainWindow):
                 self._set_update_status("GitHub could not be reached just now. Try again later.")
             return
         if not is_newer(latest):
-            self._new_version = None
+            if not self._downloader.busy:
+                self._forget_update()
             self._set_update_status(f"You have the newest version, {__version__}." if asked else "")
-            self._update_tray()
             return
-        self._new_version = latest
-        page = release_page(latest)
-        self._set_update_status(
-            f"Version {latest} is out; you have {__version__}. "
-            f'<a href="{page}">Get it from GitHub</a>'  # coloured by the settings, as their theme is
-        )
-        self._update_tray()
+        if latest != self._new_version and not self._downloader.busy:
+            self._forget_update()
+            self._new_version = latest
+        self._set_update_status("")
         if not asked and self._settings.value(UPDATE_TOLD, "") != latest:
             self._settings.setValue(UPDATE_TOLD, latest)  # once per version
-            self._tell(f"{APP_NAME} {latest} is out", "Click to open its download page on GitHub.", page)
+            if self.installs_updates:
+                words, click = "Click to update. It downloads from GitHub and installs.", "Update now"
+            else:
+                words, click = "Click to open its page on GitHub.", "Open"
+            self._tell(f"{APP_NAME} {latest} is out", words, self.update_now, click)
 
     def _set_update_status(self, text: str) -> None:
         self._update_status = text
-        if self._settings_dialog is not None:
-            self._settings_dialog.set_update_status(text)
+        self._show_update()
 
-    def _open_new_version(self) -> None:
-        if self._new_version is not None:
-            QDesktopServices.openUrl(QUrl(release_page(self._new_version)))
+    def _forget_update(self) -> None:
+        self._new_version, self._update_ready, self._update_progress, self._update_error = None, None, None, ""
+        self._show_update()
+
+    def update_now(self) -> None:
+        """Update now: download the new version's installer from GitHub, check it and install it. A
+        copy run from its source code opens the release's page instead."""
+        version = self._new_version
+        if version is None or self._closing:
+            return
+        if not self.installs_updates:
+            QDesktopServices.openUrl(QUrl(release_page(version)))
+            return
+        if self._update_ready is not None:
+            self._install_update()
+            return
+        if not self._downloader.start(version):
+            return  # already downloading
+        logger.info("downloading version %s", version)
+        self._update_progress, self._update_error = 0, ""
+        self._show_update()
+        if self._phase is Phase.STREAMING:
+            self._tell(f"Downloading {APP_NAME} {version}", "When it's here, you choose when it installs.")
+        elif not self.isVisible() or self._in_tray:
+            self._tell(f"Downloading {APP_NAME} {version}", "It installs when the download is done.")
+
+    def _on_update_progress(self, done: int, size: int) -> None:
+        if self._update_progress is not None and size > 0:
+            self._update_progress = min(100, done * 100 // size)
+            self._show_update()
+
+    def _on_update_failed(self, problem: str) -> None:
+        if self._new_version is None:
+            return  # turned off meanwhile
+        self._update_progress, self._update_error = None, problem
+        self._show_update()
+        if not self._closing and (not self.isVisible() or self._in_tray or self._phase is Phase.STREAMING):
+            self._tell(f"{APP_NAME} {self._new_version} didn't download", problem)
+
+    def _on_update_downloaded(self, path: Path) -> None:
+        if self._new_version is None or self._closing:
+            return  # turned off or closed meanwhile
+        self._update_progress, self._update_ready = None, Path(path)
+        self._show_update()
+        if self._phase is Phase.STREAMING or self._session.recording:
+            # Installing closes the app, and the mirroring with it: the user says when.
+            self._tell(
+                f"{APP_NAME} {self._new_version} is ready to install",
+                f"Click to install it. {APP_NAME} closes for a moment and the mirroring ends.",
+                self._install_update,
+                "Install now",
+            )
+            return
+        self._install_update()
+
+    def _install_update(self) -> None:
+        """Start the checked installer and close: it opens the app again when it has installed."""
+        path, version = self._update_ready, self._new_version
+        if path is None or version is None or self._closing:
+            return
+        self._settings.setValue(UPDATE_INSTALLING, version)
+        self._settings.sync()
+        try:
+            self._run_installer(path, not self.isVisible() or self._in_tray)
+        except OSError as exc:
+            logger.warning("the installer for %s didn't start: %s", version, exc)
+            self._settings.remove(UPDATE_INSTALLING)
+            self._update_ready, self._update_error = None, f"The installer didn't start: {exc.strerror or exc}."
+            self._show_update()
+            return
+        self.quit()
+
+    def _after_update(self) -> None:
+        """Opened by the installer of an update: say whether the new version is in."""
+        wanted = str(self._settings.value(UPDATE_INSTALLING, "") or "")
+        if not wanted or self._closing:
+            return
+        self._settings.remove(UPDATE_INSTALLING)
+        if wanted == __version__:
+            logger.info("updated to %s", __version__)
+            title, words = f"{APP_NAME} is updated", f"This is version {__version__}."
+            self._updated_note = f"{APP_NAME} is updated to version {__version__}."
+        else:
+            logger.warning("the update to %s didn't install; this is still %s", wanted, __version__)
+            title, words = f"{APP_NAME} {wanted} wasn't installed", "The installer stopped before the end."
+            self._updated_note = f"{title}: the installer stopped before the end."
+        # On the connect page for a moment; otherwise in a message.
+        QTimer.singleShot(_UPDATED_NOTE_MS, self, self._end_updated_note)
+        self._show_update()
+        if not self.isVisible() or self._in_tray or self._phase is Phase.STREAMING:
+            self._tell(title, words)
+        if self.installs_updates:
+            QTimer.singleShot(_CLEAN_UP_MS, self, self._downloader.clean_up)
+
+    def _end_updated_note(self) -> None:
+        self._updated_note = ""
+        self._show_update()
+
+    def _show_update(self) -> None:
+        """How the new version is getting on, everywhere it shows: in the settings, on the connect page
+        and in the notification area's menu."""
+        version = self._new_version
+        button, busy = "", False  # the settings' button: Check now, unless it says otherwise
+        page_text, page_button = self._updated_note, ""
+        tray, tray_on = "", True
+        if version is None:
+            text = self._update_status
+        elif not self.installs_updates:
+            page = release_page(version)  # the settings colour the link as their theme is
+            text = f'Version {version} is out; you have {__version__}. <a href="{page}">Get it from GitHub</a>'
+            page_text, page_button = f"Version {version} is out.", "Get it from GitHub"
+            tray = f"Get version {version}…"
+        elif self._update_progress is not None:
+            text = page_text = tray = f"Downloading version {version}: {self._update_progress}%"
+            button, busy, tray_on = "Updating…", True, False
+        elif self._update_ready is not None:
+            text = (
+                f"Version {version} is downloaded and checked. Installing it closes {APP_NAME} for a moment; "
+                "it opens again when it's done."
+            )
+            page_text, page_button = f"Version {version} is ready to install.", "Install now"
+            button, tray = "Install now", f"Install version {version}"
+        elif self._update_error:
+            page = release_page(version)
+            text = f'The update didn\'t download. {self._update_error} <a href="{page}">Get it from GitHub</a>'
+            page_text = f"The update to version {version} didn't download. {self._update_error}"
+            page_button = "Try again"
+            button, tray = "Try again", f"Update to version {version}"
+        else:
+            page = release_page(version)
+            text = f'Version {version} is out; you have {__version__}. <a href="{page}">What\'s new</a>'
+            page_text, page_button = f"Version {version} is out.", "Update now"
+            button, tray = "Update now", f"Update to version {version}"
+        if self._settings_dialog is not None:
+            self._settings_dialog.set_update_status(text, button, busy)
+        self._setup.show_update(page_text, page_button)
+        if getattr(self, "_tray", None) is not None:
+            self._tray_update.setText(tray)
+            self._tray_update.setVisible(bool(tray))
+            self._tray_update.setEnabled(tray_on)
 
     # ---- the shortcut from any app ----
 
@@ -1748,7 +1935,7 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         opener = menu.addAction(f"Open {APP_NAME}", self.show_from_tray)
         menu.setDefaultAction(opener)  # in bold: what a click on the icon does
-        self._tray_update = menu.addAction("", self._open_new_version)
+        self._tray_update = menu.addAction("", self.update_now)
         self._tray_update.setVisible(False)
         menu.addSeparator()
         self._tray_state = menu.addAction("")
@@ -1767,9 +1954,9 @@ class MainWindow(QMainWindow):
         return tray
 
     def _on_message_clicked(self) -> None:
-        opens, self._message_opens = self._message_opens, None
-        if opens is not None:
-            QDesktopServices.openUrl(QUrl(opens))
+        action, self._message_action = self._message_action, None
+        if action is not None:
+            action()
         else:
             self.show_from_tray()
 
@@ -1795,8 +1982,6 @@ class MainWindow(QMainWindow):
         self._tray_password.setText(f"AirPlay password: {password}")
         self._tray_password.setVisible(airplay)
         self._tray_new_password.setVisible(airplay)
-        self._tray_update.setText(f"Get version {self._new_version}…" if self._new_version else "")
-        self._tray_update.setVisible(self._new_version is not None)
         tip = f"{APP_NAME}\n{state}"
         if self._battery is not None:
             tip += f"\niPhone battery: {self._battery.percent}%" + (", charging" if self._battery.charging else "")
@@ -1817,7 +2002,7 @@ class MainWindow(QMainWindow):
         self.hide()
         if self._tray is not None and not self._settings.value(TRAY_HINT_SHOWN, False, bool):
             self._settings.setValue(TRAY_HINT_SHOWN, True)
-            self._message_opens = None
+            self._message_action = None
             self._tray.showMessage(
                 f"{APP_NAME} is still running",
                 "It opens when the phone starts mirroring. To quit, or to change this, right-click its icon here.",
@@ -1887,10 +2072,11 @@ class MainWindow(QMainWindow):
             )
             self._settings_dialog.extra_changed.connect(self._apply_extra)
             self._settings_dialog.check_now.connect(self.check_for_updates_now)
+            self._settings_dialog.update_now.connect(self.update_now)
             self._settings_dialog.waves_changed.connect(self._apply_waves)
             self._settings_dialog.set_theme(self._theme)
             self._settings_dialog.set_extra_note(HOTKEY, self._hotkey_note)
-            self._settings_dialog.set_update_status(self._update_status)
+            self._show_update()
         else:
             self._settings_dialog.refresh()
         self._settings_dialog.show()
@@ -1943,6 +2129,7 @@ class MainWindow(QMainWindow):
         self._closing = True
         self._end_timer.stop()
         self._update_timer.stop()
+        self._downloader.cancel()
         self._record_timer.stop()
         if self._hotkey is not None:
             self._hotkey.unregister()
