@@ -317,6 +317,8 @@ QLabel#muted {{ color: {t.muted}; font-size: 12px; }}
 QLabel#pill {{ border-radius: 9px; padding: 2px 10px; font-size: 12px; font-weight: 600; }}
 QLabel#recording {{ color: {t.record}; font-size: 12px; font-weight: 600; }}
 QLabel#low {{ color: {t.record}; font-size: 12px; font-weight: 600; }}
+QLabel#caption {{ color: {t.text}; font-size: 13px; }}
+QLabel#caption[active="false"] {{ color: {t.text2}; }}
 QLabel#title {{ font-size: 22px; font-weight: 600; }}
 QLabel#text {{ color: {t.text2}; font-size: 14px; }}
 QLabel#note {{ color: {t.muted}; font-size: 12px; border-left: 2px solid {t.note_line}; padding-left: 10px; }}

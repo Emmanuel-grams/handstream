@@ -100,8 +100,8 @@ Close the window and Handstream keeps running in the notification area, ready fo
   <img src="docs/settings.png" width="480" alt="The settings, in groups on dark cards with orange switches: the window, the AirPlay password, starting, the waves with their colour sets and speed, and the extras">
 </p>
 
-The gear on the setup page, the gear at the bottom of the rail, or **Settings…** in the notification
-area. Every choice takes effect at once, with a switch, in groups on cards.
+The gear at the top of the connect page, the gear at the bottom of the rail, or **Settings…** in the
+notification area. Every choice takes effect at once, with a switch, in groups on cards.
 
 - **Keep running when the window is closed** (on): in the notification area. When it's off, closing
   the window quits.
@@ -222,12 +222,18 @@ keep on top; then sound on this PC, copy from the phone, Wi-Fi, the AirPlay dela
 About, and the settings. A button that is on turns orange; the record button turns red while it
 records. Over AirPlay, only the buttons that work there are shown.
 
+There is no separate title bar: "Handstream" and the minimize, maximize and close buttons sit on the
+window's own background, across the top of the connect page's waves or above the phone. It is still
+Windows' frame: drag the top to move the window, double-click it to maximize, drag any edge to resize,
+right-click it or press Alt+Space for the window menu, and on Windows 11 point at maximize for the snap
+layouts.
+
 With the controls hidden the window has no frame or title bar: just the phone's screen. Drag it to
 move it (Ctrl+drag in the cable modes, where a drag is a swipe on the phone) and drag its edges to
 resize it (over AirPlay). Alt+F4 closes it. Resizing always keeps the phone's exact shape, so there
 are no bars around the picture. A pin appears at the top right while the mouse is over it: it keeps
 the window on top of other windows (the same as the pin on the rail). When the phone stops
-mirroring, the window comes back with its title bar, out of full screen, at the size it had before.
+mirroring, the window comes back with its title row, out of full screen, at the size it had before.
 
 ## Copying from the phone
 

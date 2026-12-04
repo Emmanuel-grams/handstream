@@ -27,8 +27,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from PySide6.QtCore import QPoint, QRect, QSettings, QSize, Qt  # noqa: E402
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QSurfaceFormat  # noqa: E402
+from PySide6.QtCore import QPoint, QRect, QRectF, QSettings, QSize, Qt  # noqa: E402
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QSurfaceFormat  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon  # noqa: E402
 
@@ -50,6 +50,7 @@ from handstream.ui.main_window import MainWindow  # noqa: E402
 DOCS, ASSETS = ROOT / "docs", ROOT / "assets"
 SAMPLE_PASSWORD = "472915"  # made up for the pictures
 BACKDROP = QColor("#151517")  # the family's frame colour, around pictures put together
+BORDER = QColor(255, 255, 255, 28)  # Windows 11's hairline around a window: seen on dark, not on light
 
 
 class Clipboard:
@@ -159,6 +160,8 @@ def folders(folder):
 
 
 def rounded(image, radius=10):
+    """The picture with Windows 11's rounded corners and its hairline border: a dark window's title row
+    is the backdrop's colour, and the border is what shows where the window starts, as on the desktop."""
     out = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
     out.fill(Qt.GlobalColor.transparent)
     p = QPainter(out)
@@ -167,6 +170,10 @@ def rounded(image, radius=10):
     path.addRoundedRect(0, 0, image.width(), image.height(), radius, radius)
     p.setClipPath(path)
     p.drawImage(0, 0, image)
+    p.setClipping(False)
+    p.setPen(QPen(BORDER, 1))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(0.5, 0.5, image.width() - 1, image.height() - 1), radius - 0.5, radius - 0.5)
     p.end()
     return out
 

@@ -69,7 +69,7 @@ from ..core import keymap, ocr
 from ..core.hotkey import GlobalHotkey
 from ..core.session import Exact, Quality, Session, Stats
 from ..core.updates import UpdateChecker, due, is_newer, release_page
-from . import theme
+from . import theme, title_row
 from .fonts import ui_font, use_everywhere
 from .preferences import (
     APP_NAME,
@@ -89,6 +89,7 @@ from .preferences import (
     tray_when_ended,
     waves_style,
 )
+from .title_row import TITLE_HEIGHT, TitleRow
 from .video_view import VideoView, is_controls_key
 from .waves import WavesBackground
 
@@ -325,7 +326,6 @@ SETTINGS_GLYPH = 0xE713
 class SetupPage(QWidget):
     action = Signal()
     switch_mode = Signal()
-    settings_requested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -362,15 +362,6 @@ class SetupPage(QWidget):
         outer.addStretch(3)
         self._box = box  # the waves fade out behind it
         box.installEventFilter(self)
-        # Made last, so it is last in the tab order: the window doesn't start with the focus on it.
-        self._gear = QToolButton(self)
-        self._gear.setFixedSize(36, 36)
-        self._gear.setIcon(glyph_icon(SETTINGS_GLYPH))
-        self._gear.setIconSize(QSize(16, 16))
-        self._gear.setToolTip("Settings")
-        self._gear.setAccessibleName("Settings")
-        self._gear.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._gear.clicked.connect(self.settings_requested)
 
     def show_status(self, status: Status) -> None:
         title, text, button, note = PAGES.get(status.phase, ("", "", "", ""))
@@ -388,7 +379,6 @@ class SetupPage(QWidget):
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
         self.waves.setGeometry(self.rect())
-        self._gear.move(self.width() - self._gear.width() - 12, 12)  # the top right corner, out of the way
 
     def eventFilter(self, watched, event) -> bool:  # type: ignore[override]
         if watched is self._box and event.type() in (QEvent.Type.Resize, QEvent.Type.Move):
@@ -476,6 +466,15 @@ class MainWindow(QMainWindow):
         self._strip = self._build_strip()
         outer.addWidget(self._strip)
         self.setCentralWidget(body)
+        self._outer = outer
+        # In place of Windows' title bar: the title and the window's buttons, over the page's own
+        # background. While mirroring, the phone and the controls start below it.
+        self._title_row = TitleRow(body, APP_NAME, glyph_icon(SETTINGS_GLYPH))
+        self._title_row.minimize.clicked.connect(self.showMinimized)
+        self._title_row.maximize.clicked.connect(self._toggle_maximized)
+        self._title_row.close_button.clicked.connect(self.close)
+        self._title_row.gear.clicked.connect(self.show_settings)
+        body.installEventFilter(self)  # the row follows the window's width
         self._set_controls_visible(False)
 
         session.status_changed.connect(self._on_status)
@@ -487,7 +486,6 @@ class MainWindow(QMainWindow):
         session.frame_ready.connect(self._fit_once)
         self._setup.action.connect(self._on_setup_action)
         self._setup.switch_mode.connect(self._switch_mode)
-        self._setup.settings_requested.connect(self.show_settings)
         self.view.paste_requested.connect(self._paste)
         self.view.select_requested.connect(self._start_selection)
         self.view.selection_ended.connect(lambda: self._select_button.setChecked(False))
@@ -713,6 +711,7 @@ class MainWindow(QMainWindow):
         shown = self._full_screen_controls if self.isFullScreen() else not self._controls_hidden
         self._rail.setVisible(streaming and shown)
         self._strip.setVisible(streaming and shown)
+        self._update_title_row()
 
     def _controls_keys(self) -> str:
         return "Esc" if self.view.keys_to_phone else "H or Esc"
@@ -730,7 +729,7 @@ class MainWindow(QMainWindow):
             self._settings.setValue("controls_hidden", self._controls_hidden)
             self._set_controls_visible(True)
             # The window gives up the controls' room and its frame, or takes them back.
-            place = QRect(picture.topLeft(), picture.size() + self._chrome())
+            place = QRect(picture.topLeft() - QPoint(0, self._above_picture()), picture.size() + self._chrome())
             if not self._apply_frame(place) and not self.isMaximized():
                 self.setGeometry(place)
                 self._keep_on_screen()
@@ -745,10 +744,15 @@ class MainWindow(QMainWindow):
         return hint
 
     def _chrome(self) -> QSize:
-        """What the window shows besides the picture: the controls, when they are shown."""
+        """What the window shows besides the picture: the controls and the title row above, when they
+        are shown."""
         if self._rail.isHidden():
             return QSize(0, 0)
-        return QSize(self._rail.minimumWidth(), self._strip.minimumHeight())
+        return QSize(self._rail.minimumWidth(), self._strip.minimumHeight() + self._above_picture())
+
+    def _above_picture(self) -> int:
+        """The title row's height while it is over the picture: in a window, with the controls shown."""
+        return 0 if self._rail.isHidden() or self.isFullScreen() else TITLE_HEIGHT
 
     def _keep_on_screen(self) -> None:
         area, frame = self.screen().availableGeometry(), self.frameGeometry()
@@ -775,7 +779,8 @@ class MainWindow(QMainWindow):
         if self.isFullScreen() or bool(self.windowFlags() & Qt.WindowType.FramelessWindowHint) == borderless:
             return False
         if place is None:
-            place = QRect(self.view.mapToGlobal(QPoint(0, 0)), self.view.size() + self._chrome())
+            top_left = self.view.mapToGlobal(QPoint(0, 0)) - QPoint(0, self._above_picture())
+            place = QRect(top_left, self.view.size() + self._chrome())
         maximized = self.isMaximized()
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, borderless)  # this hides the window
         if self._in_tray:  # it stays hidden, and opens as it is now
@@ -792,7 +797,79 @@ class MainWindow(QMainWindow):
             self._keep_on_screen()
         if not borderless:
             self.view.unsetCursor()
+        self._update_title_row()
         return True
+
+    # ---- the title row, in place of Windows' title bar (title_row.py) -------------------------------
+
+    def _own_frame(self) -> bool:
+        """Whether the window has Windows' frame with the title row instead of its caption: not while
+        it is only the phone (no frame at all) or full screen."""
+        return (
+            sys.platform == "win32"
+            and not self.windowFlags() & Qt.WindowType.FramelessWindowHint
+            and not self.isFullScreen()
+        )
+
+    def _update_title_row(self) -> None:
+        """The row over the connect page's background, with the settings in it; while mirroring, above
+        the phone and the controls, which start below it."""
+        row = self._title_row
+        shown = self._own_frame()
+        streaming = self._phase is Phase.STREAMING
+        row.setVisible(shown)
+        row.gear.setVisible(not streaming)
+        top = TITLE_HEIGHT if shown and streaming else 0
+        if self._outer.contentsMargins().top() != top:
+            self._outer.setContentsMargins(0, top, 0, 0)
+        row.setGeometry(0, 0, self.centralWidget().width(), TITLE_HEIGHT)
+        row.set_maximized(self.isMaximized())
+        row.raise_()
+
+    def _fit_own_frame(self) -> None:
+        """A new window starts with Windows' caption. Qt changes the frame once it has made the window,
+        which takes the caption away; if it hasn't by now, change it here. Either way the window keeps
+        its place (title_row.keep_client_in_place)."""
+        if self._own_frame() and title_row.has_caption(int(self.winId())):
+            title_row.refresh_frame(int(self.winId()))
+
+    def _toggle_maximized(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def _maximize_button_message(self, msg: ctypes.wintypes.MSG) -> bool:
+        """Windows sends the maximize button's pointer and clicks as its own (non-client) messages, as it
+        does for its own buttons: show them on the button, and maximize on a click. True when handled."""
+        button = self._title_row.maximize
+        on_it = msg.wParam == title_row.HTMAXBUTTON
+        if msg.message == title_row.WM_NCMOUSEMOVE:
+            if on_it != button.hovered:
+                button.set_state(hovered=on_it, pressed=button.pressed and on_it)
+                if on_it:
+                    title_row.track_leave(msg.hWnd)
+            return False  # Windows goes on: snap layouts
+        if msg.message == title_row.WM_NCMOUSELEAVE:
+            button.set_state(hovered=False, pressed=False)
+            return False
+        if msg.message in (title_row.WM_NCLBUTTONDOWN, title_row.WM_NCLBUTTONDBLCLK) and on_it:
+            button.set_state(pressed=True)
+            return True  # not Windows' own: it would draw its old button
+        if msg.message == title_row.WM_NCLBUTTONUP and on_it:
+            clicked = button.pressed
+            button.set_state(pressed=False)
+            if clicked:
+                self._toggle_maximized()
+            return True
+        return False
+
+    def changeEvent(self, event) -> None:  # type: ignore[override]
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange:
+            self._title_row.set_active(self.isActiveWindow())
+        elif event.type() == QEvent.Type.WindowStateChange:
+            self._update_title_row()
 
     # ---- session ----------------------------------------------------------------------------------
 
@@ -1021,7 +1098,7 @@ class MainWindow(QMainWindow):
         self._sized_for = shape
         area = self.screen().availableGeometry()
         hidden = self._controls_hidden
-        chrome = QSize(0, 0) if hidden else QSize(self._rail.minimumWidth(), self._strip.minimumHeight())
+        chrome = QSize(0, 0) if hidden else QSize(self._rail.minimumWidth(), self._strip.minimumHeight() + TITLE_HEIGHT)
         frame_h = 0 if hidden else self.frameGeometry().height() - self.height()
         room_w, room_h = area.width() * 0.9 - chrome.width(), area.height() * 0.94 - chrome.height() - frame_h
         scale = min(room_w / size[0], room_h / size[1], 1.0)
@@ -1240,6 +1317,8 @@ class MainWindow(QMainWindow):
     # ---- the floating pin ----
 
     def eventFilter(self, watched, event) -> bool:  # type: ignore[override]
+        if watched is self.centralWidget() and event.type() == QEvent.Type.Resize:
+            self._title_row.setGeometry(0, 0, self.centralWidget().width(), TITLE_HEIGHT)
         if watched is self.view:
             kind = event.type()
             if kind in (QEvent.Type.Enter, QEvent.Type.MouseMove, QEvent.Type.HoverMove):
@@ -1288,11 +1367,29 @@ class MainWindow(QMainWindow):
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         self._colour_title_bar()  # a borderless switch makes the window anew, without it
+        self._fit_own_frame()  # and with Windows' caption
+        self._update_title_row()
 
     def nativeEvent(self, event_type, message):  # type: ignore[override]
         """While an edge is dragged, keep the picture the phone's exact shape: no bars around it."""
         if sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG":
             msg = ctypes.wintypes.MSG.from_address(int(message))
+            if self._own_frame():
+                if msg.message == title_row.WM_WINDOWPOSCHANGING:
+                    title_row.keep_client_in_place(msg)  # and Qt goes on with it
+                if msg.message == title_row.WM_NCCALCSIZE and msg.wParam:
+                    return True, title_row.remove_caption(msg)
+                if msg.message == title_row.WM_NCHITTEST:
+                    return True, title_row.hit_test(msg, self, self._title_row)
+                if msg.message == title_row.WM_NCRBUTTONUP and msg.wParam == title_row.HTCAPTION:
+                    title_row.show_window_menu(msg.hWnd, *title_row.message_point(msg.lParam), right_button=True)
+                    return True, 0
+                alt = msg.lParam & (1 << 29)
+                if msg.message == title_row.WM_SYSKEYDOWN and msg.wParam == title_row.VK_SPACE and alt:
+                    title_row.show_window_menu(msg.hWnd, *title_row.window_menu_point(msg.hWnd, self.devicePixelRatioF()))
+                    return True, 0
+                if self._maximize_button_message(msg):
+                    return True, 0
             if msg.message in (WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED):
                 self._theme_timer.start()  # the theme, high contrast or animation effects may have changed
             size = self.view.upright_size()
@@ -1608,6 +1705,7 @@ class MainWindow(QMainWindow):
         Glyph.use(t)
         self.setStyleSheet(theme.main_style(t))
         self._colour_title_bar()
+        self._title_row.set_theme(t)
         self.view.set_theme(t)
         if self._settings_dialog is not None:
             self._settings_dialog.set_theme(t)
@@ -1618,8 +1716,9 @@ class MainWindow(QMainWindow):
         self._apply_waves()
 
     def _colour_title_bar(self) -> None:
-        """Windows 11 draws the title bar in the panel's colour, as in the other EG apps; with high
-        contrast, in Windows' own colours."""
+        """Windows' frame in the theme: dark in a dark theme (its edge, and the window menu); with high
+        contrast, Windows' own colours. The title row takes the caption's place (title_row.py), but the
+        caption colour is still set, for the moment a new window shows before its caption is taken away."""
         from .eg import set_caption, tokens
 
         if self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
@@ -1811,6 +1910,7 @@ class MainWindow(QMainWindow):
         self._intro = Intro(self.centralWidget(), self._theme.window, self._theme.intro_text)
         self._intro.done.connect(self._intro_done)
         self._intro.play()
+        self._title_row.raise_()  # the window's buttons stay usable, as Windows' title bar did
 
     def play_intro_now(self) -> None:
         if not self.isVisible():

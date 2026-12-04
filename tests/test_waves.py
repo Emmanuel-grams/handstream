@@ -171,7 +171,9 @@ class WavesTests(unittest.TestCase):
             self.window.apply_theme()
             t = self.window._theme
             self.assertEqual(t.name, theme.LIGHT_NAME if light else theme.DARK_NAME)
-            words = ((page._title, t.text), (page._text, t.text2), (page._note, t.muted), (page._switch, t.link))
+            row = self.window._title_row  # the window's title, bright in front and dimmer behind, and its buttons
+            words = ((page._title, t.text), (page._text, t.text2), (page._note, t.muted), (page._switch, t.link),
+                     (row.title, t.text), (row.title, t.text2), (row.minimize, t.text), (row.close_button, t.text2))
             for phase in (Phase.SEARCHING, Phase.NEEDS_DEVELOPER_MODE):
                 self.window._on_status(Status(phase))
                 self.pump(0.05)
@@ -183,9 +185,9 @@ class WavesTests(unittest.TestCase):
                         picture = self.waves.picture()
                         scale = self.waves.scale()
                         for label, ink in words:
-                            if not label.isVisible() or not label.text():
+                            if not label.isVisible() or not (label.text() or hasattr(label, "glyph")):  # glyph: a window button
                                 continue
-                            at = label.mapTo(page, QPoint(0, 0))
+                            at = page.mapFrom(self.window, label.mapTo(self.window, QPoint(0, 0)))
                             under = picture.copy(
                                 int(at.x() * scale), int(at.y() * scale),
                                 max(1, int(label.width() * scale)), max(1, int(label.height() * scale)),
