@@ -833,6 +833,25 @@ class TrayTests(unittest.TestCase):
         self.window.quit()
         self.assertEqual(self.closed, [True])
 
+    def test_windows_ending_the_session_closes_it_at_once(self) -> None:
+        self.streaming()
+        asked: list[bool] = []
+        stop = self.session.stop
+
+        def spy(wait: bool = True) -> None:
+            asked.append(wait)
+            stop(wait=wait)
+
+        with mock.patch.object(self.session, "stop", spy):
+            began = time.monotonic()
+            self.window.end_for_windows()
+            took = time.monotonic() - began
+        self.addCleanup(self.session.stop)  # it goes on stopping by itself; the test waits for it here
+        self.assertEqual(asked, [False])  # the phone connection isn't waited for
+        self.assertEqual(self.closed, [True])
+        self.assertTrue(self.window.ended_for_windows)
+        self.assertLess(took, 1.0)
+
     def test_mirroring_ending_hides_it_and_starting_brings_it_back(self) -> None:
         self.streaming()
         self.window._on_status(Status(Phase.WAITING_FOR_AIRPLAY, "Password: 135792"))  # the phone stopped

@@ -5,17 +5,20 @@ choose them in."""
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QSettings, Qt, Signal
-from PySide6.QtGui import QColor, QGuiApplication
+from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QColorDialog,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -207,6 +210,42 @@ def _label(text: str, kind: str = "", wrap: bool = False) -> QLabel:
     return label
 
 
+def _plain(text: str) -> str:
+    """Words as the search compares them: any case, apostrophes and hyphens or not, colour or color."""
+    text = text.casefold().replace("’", "").replace("'", "").replace("-", " ")
+    return text.replace("colour", "color")
+
+
+@dataclass
+class _Row:
+    title: str
+    line: QWidget
+    parting: Optional[QFrame]  # the hairline above it, after the group's first row
+    words: str  # what the search finds it by, as _plain makes them
+
+
+@dataclass
+class _Group:
+    box: QWidget  # the heading and its card
+    title: str
+    rows: list[_Row] = field(default_factory=list)
+
+
+NOTHING_FOUND = "No settings match “{}”"
+_SCROLL_BAR = 12  # its width, as eg's style sheet gives it
+
+# Other words someone might search an extra by.
+_SEARCH_ALSO = {
+    RECORDING: "video capture",
+    SCREENSHOT_TO_CLIPBOARD: "picture capture copy",
+    SHOW_TAPS: "taps touches pointer mouse cursor presentation",
+    BATTERY: "charge charging power",
+    HOTKEY: "shortcut keyboard key",
+    FOLLOW_WINDOWS: "theme dark mode light mode appearance",
+    UPDATES: "updates upgrade check",
+}
+
+
 class SettingsDialog(QDialog):
     """Choices take effect at once; Close only closes. In the EG family's look: groups of settings on
     cards, a switch for each one, and one orange button."""
@@ -238,10 +277,33 @@ class SettingsDialog(QDialog):
         self.setWindowTitle(f"{APP_NAME} settings")
         self.setMinimumWidth(520)
 
-        # Everything but Close scrolls, when the screen is too short for it all.
+        # The title and the search stay where they are. Everything else scrolls when the screen is too
+        # short for it all, except Close.
+        self._header = QWidget(objectName="header")
+        top = QHBoxLayout(self._header)
+        top.setContentsMargins(24, 20, 24 + _SCROLL_BAR, 0)  # the search ends where the cards do
+        top.setSpacing(16)
+        top.addWidget(_label("Settings", "title"), 0, Qt.AlignmentFlag.AlignVCenter)
+        top.addStretch(1)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search settings")
+        self.search.setAccessibleName("Search settings")
+        self.search.setToolTip("Search settings (Ctrl+F)")
+        self.search.setFixedWidth(256)
+        self._search_icon = self.search.addAction(QIcon(), QLineEdit.ActionPosition.LeadingPosition)
+        self._search_icon.triggered.connect(self._focus_search)
+        self._clear = self.search.addAction(QIcon(), QLineEdit.ActionPosition.TrailingPosition)
+        self._clear.setToolTip("Clear (Esc)")
+        self._clear.setVisible(False)
+        self._clear.triggered.connect(self.search.clear)
+        self.search.textChanged.connect(self._filter)
+        self.search.installEventFilter(self)
+        top.addWidget(self.search, 0, Qt.AlignmentFlag.AlignVCenter)
+        QShortcut(QKeySequence(QKeySequence.StandardKey.Find), self, self._focus_search)
+
         page = QWidget(objectName="page")
         outer = QVBoxLayout(page)
-        outer.setContentsMargins(24, 20, 24, 8)
+        outer.setContentsMargins(24, 0, 24, 8)
         outer.setSpacing(0)
         scroll = QScrollArea()
         scroll.setWidget(page)
@@ -249,28 +311,49 @@ class SettingsDialog(QDialog):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         self._page, self._scroll = page, scroll
-        outer.addWidget(_label("Settings", "title"))
+        # The rows keep their place when the scroll bar goes (as a search can make it): its room stays.
+        scroll.verticalScrollBar().rangeChanged.connect(
+            lambda _low, high: outer.setContentsMargins(24, 0, 24 if high > 0 else 24 + _SCROLL_BAR, 8)
+        )
+        self._groups: list[_Group] = []
 
         def group(title: str, about: str = "") -> QVBoxLayout:
-            """A heading, and a card for the group's rows."""
-            outer.addSpacing(22)
-            outer.addWidget(_label(title, "heading"))
+            """A heading, and a card for the group's rows. The search hides both when nothing in it
+            matches."""
+            box = QWidget()
+            column = QVBoxLayout(box)
+            column.setContentsMargins(0, 22, 0, 0)
+            column.setSpacing(0)
+            column.addWidget(_label(title, "heading"))
             if about:
-                outer.addSpacing(2)
-                outer.addWidget(_label(about, "caption", wrap=True))
-            outer.addSpacing(8)
+                column.addSpacing(2)
+                column.addWidget(_label(about, "caption", wrap=True))
+            column.addSpacing(8)
             card = eg.Card()
             body = QVBoxLayout(card)
             body.setContentsMargins(16, 4, 16, 4)
             body.setSpacing(0)
-            outer.addWidget(card)
+            column.addWidget(card)
+            outer.addWidget(box)
+            self._groups.append(_Group(box, title))
             return body
 
-        def row(body: QVBoxLayout, title: str, about: str = "", *controls: QWidget) -> tuple[QLabel, QVBoxLayout]:
-            """A setting: its name and what it does on the left, its controls on the right. Rows on a
-            card are parted by a hairline."""
-            if body.count():
-                body.addWidget(eg.hline())
+        def add_row(body: QVBoxLayout, line: QWidget, title: str, words: str) -> None:
+            """A row of the latest group, parted from the one before by a hairline. The search finds it by
+            its group's name, its title and ``words``."""
+            current = self._groups[-1]
+            parting = None
+            if current.rows:
+                parting = eg.hline()
+                body.addWidget(parting)
+            body.addWidget(line)
+            current.rows.append(_Row(title, line, parting, _plain(f"{current.title} {title} {words}")))
+
+        def row(
+            body: QVBoxLayout, title: str, about: str = "", *controls: QWidget, also: str = ""
+        ) -> tuple[QLabel, QVBoxLayout]:
+            """A setting: its name and what it does on the left, its controls on the right. ``also``: other
+            words someone might search for it by."""
             line = QWidget()
             h = QHBoxLayout(line)
             h.setContentsMargins(0, 10, 0, 10)
@@ -287,7 +370,7 @@ class SettingsDialog(QDialog):
                 if isinstance(control, eg.ToggleSwitch):  # a screen reader says what it turns on
                     control.setAccessibleName(title)
                     control.setAccessibleDescription(about)
-            body.addWidget(line)
+            add_row(body, line, title, f"{about} {also}")
             return note, words
 
         def switch(on: bool, changed: Callable[[bool], None]) -> eg.ToggleSwitch:
@@ -311,6 +394,7 @@ class SettingsDialog(QDialog):
             "Keep running when the window is closed",
             f"In the notification area, ready for the phone. When it's off, closing the window quits {APP_NAME}.",
             self.close_toggle,
+            also="tray background minimise minimize exit",
         )
         self.ended_toggle = switch(
             bool(settings.value(TRAY_WHEN_ENDED, True, bool)), lambda on: settings.setValue(TRAY_WHEN_ENDED, on)
@@ -320,6 +404,7 @@ class SettingsDialog(QDialog):
             "Go to the notification area when mirroring stops",
             "The window opens again when the phone starts mirroring.",
             self.ended_toggle,
+            also="tray hide minimise minimize",
         )
 
         cards = group("AirPlay password")
@@ -342,13 +427,26 @@ class SettingsDialog(QDialog):
         words.addWidget(self.password_note)
         h.addLayout(words, 1)
         h.addWidget(button("New password", self._on_new_password), 0, Qt.AlignmentFlag.AlignTop)
-        cards.addWidget(line)
+        add_row(cards, line, "AirPlay password", f"New password code {self.password_note.text()}")
 
         cards = group("Starting")
         self.intro_box = switch(intro_on(settings), lambda on: settings.setValue(INTRO, on))
-        row(cards, "Play the intro when it starts", "", button("Play it now", show_intro), self.intro_box)
+        row(
+            cards,
+            "Play the intro when it starts",
+            "",
+            button("Play it now", show_intro),
+            self.intro_box,
+            also="animation opening",
+        )
         self.startup_box = switch(starts_with_windows(), self._on_startup)
-        row(cards, "Start with Windows", "In the notification area, without the window.", self.startup_box)
+        row(
+            cards,
+            "Start with Windows",
+            "In the notification area, without the window.",
+            self.startup_box,
+            also="startup sign in log in login boot automatically tray",
+        )
 
         cards = group("Waves")
         self.waves_box = switch(waves_on(settings), self._on_waves)
@@ -358,12 +456,12 @@ class SettingsDialog(QDialog):
             "They move only while that page is open, and stand still when Windows' animation effects are off. "
             "With high contrast, the page is plain.",
             self.waves_box,
+            also="background",
         )
         self.waves_options = QWidget()
         options = QVBoxLayout(self.waves_options)
         options.setContentsMargins(0, 0, 0, 0)
         options.setSpacing(0)
-        options.addWidget(eg.hline())
         cards.addWidget(self.waves_options)
         swatches = QWidget()
         swatch_row = QHBoxLayout(swatches)
@@ -377,7 +475,8 @@ class SettingsDialog(QDialog):
             swatch_group.addButton(swatch)
             self.swatches[name] = swatch
             swatch_row.addWidget(swatch)
-        self._colours_note, _ = row(options, "Colours", " ", swatches)
+        presets = " ".join(names[0] for names in waves.PRESETS.values())
+        self._colours_note, _ = row(options, "Colours", " ", swatches, also=f"{presets} theme")
         self._colours_note.setAccessibleName("The colours chosen")
         self.background_button = button("Background…", lambda: self._choose_colour(WAVES_BACKGROUND))
         self.waves_colour_button = button("Waves…", lambda: self._choose_colour(WAVES_COLOUR))
@@ -389,6 +488,7 @@ class SettingsDialog(QDialog):
             "If the words would be hard to read on your background, it is made darker or lighter.",
             self.background_button,
             self.waves_colour_button,
+            also="custom pick",
         )
         self.speed = eg.Segmented()
         for key, text in ((waves.SLOW, "Slow"), (waves.NORMAL, "Normal"), (waves.FAST, "Fast")):
@@ -396,7 +496,7 @@ class SettingsDialog(QDialog):
         self.speed.setAccessibleName("Speed")
         self.speed.picked.connect(self._on_waves_speed)
         self.speed_buttons = self.speed.buttons
-        row(options, "Speed", "", self.speed)
+        row(options, "Speed", "", self.speed, also="slow normal fast animation")
         self._show_waves_choices()
 
         cards = group("Extras", "Each one is off until you turn it on, except telling you about a new version.")
@@ -405,9 +505,10 @@ class SettingsDialog(QDialog):
         for key, text, about in _EXTRAS_SHOWN:
             toggle = switch(extra(settings, key), lambda on, k=key: self._on_extra(k, on))
             self.extra_boxes[key] = toggle
+            also = _SEARCH_ALSO.get(key, "")
             if key == UPDATES:
                 self.check_button = button(CHECK_NOW, self._on_update_button)
-                note, words = row(cards, text, about, self.check_button, toggle)
+                note, words = row(cards, text, about, self.check_button, toggle, also=also)
                 self.update_status = _label("", "caption", wrap=True)
                 self.update_status.setOpenExternalLinks(True)
                 self.update_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
@@ -415,8 +516,27 @@ class SettingsDialog(QDialog):
                 words.addSpacing(2)
                 words.addWidget(self.update_status)
             else:
-                note, _ = row(cards, text, about, toggle)
+                note, _ = row(cards, text, about, toggle, also=also)
             self.extra_notes[key] = note
+
+        # What the search says when nothing matches.
+        self._nothing = QWidget()
+        column = QVBoxLayout(self._nothing)
+        column.setContentsMargins(0, 56, 0, 0)
+        column.setSpacing(0)
+        self._nothing_icon = QLabel()
+        self._nothing_icon.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        column.addWidget(self._nothing_icon)
+        column.addSpacing(12)
+        self.nothing_found = _label("", "subtitle", wrap=True)
+        self.nothing_found.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        column.addWidget(self.nothing_found)
+        column.addSpacing(4)
+        hint = _label("Check the spelling, or try other words.", "secondary", wrap=True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        column.addWidget(hint)
+        self._nothing.hide()
+        outer.addWidget(self._nothing)
         outer.addStretch(1)
 
         self._footer = QWidget()
@@ -432,6 +552,7 @@ class SettingsDialog(QDialog):
         frame = QVBoxLayout(self)
         frame.setContentsMargins(0, 0, 0, 0)
         frame.setSpacing(0)
+        frame.addWidget(self._header)
         frame.addWidget(scroll, 1)
         frame.addWidget(self._footer)
         self.set_theme(theme.DARK)
@@ -442,13 +563,77 @@ class SettingsDialog(QDialog):
         screen = self.screen() or QGuiApplication.primaryScreen()
         room = screen.availableGeometry().height() * 0.86 if screen is not None else 800
         width = max(self.minimumWidth(), 600)
-        tall = self._page.heightForWidth(width - 12)  # room for the scroll bar
-        wanted = (tall if tall > 0 else self._page.sizeHint().height()) + self._footer.sizeHint().height()
+        tall = self._page.heightForWidth(width - _SCROLL_BAR)  # room for the scroll bar
+        wanted = (
+            (tall if tall > 0 else self._page.sizeHint().height())
+            + self._header.sizeHint().height()
+            + self._footer.sizeHint().height()
+        )
         self.resize(width, int(min(wanted, room)))
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         eg.set_caption(self, self._tokens)
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        super().hideEvent(event)
+        self.search.clear()  # it opens again with every setting
+
+    # ---- the search ----
+
+    def _focus_search(self) -> None:
+        self.search.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.search.selectAll()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # type: ignore[override]
+        """In the search, Esc empties it before it closes the window, and Enter goes to the first match
+        instead of closing the window."""
+        if watched is self.search and event.type() == QEvent.Type.KeyPress:
+            key = event.key()  # type: ignore[attr-defined]
+            if key == Qt.Key.Key_Escape and self.search.text():
+                self.search.clear()
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._go_to_first_match()
+                return True
+        return super().eventFilter(watched, event)
+
+    def _go_to_first_match(self) -> None:
+        for group in self._groups:
+            for found in group.rows:
+                if not found.line.isVisibleTo(self):
+                    continue
+                for control in found.line.findChildren(QWidget):
+                    if control.isVisibleTo(self) and control.isEnabled() and control.focusPolicy() & Qt.FocusPolicy.TabFocus:
+                        control.setFocus(Qt.FocusReason.TabFocusReason)
+                        self._scroll.ensureWidgetVisible(control)
+                        return
+
+    def _filter(self, text: str) -> None:
+        """Only the settings whose words hold every word searched for; their groups' headings with them."""
+        wanted = _plain(text).split()
+        self._clear.setVisible(bool(text))
+        found = 0
+        for group in self._groups:
+            earlier = False  # a row of this group is shown above
+            for each in group.rows:
+                shown = all(word in each.words for word in wanted)
+                each.line.setVisible(shown)
+                if each.parting is not None:
+                    each.parting.setVisible(shown and earlier)
+                earlier = earlier or shown
+                found += shown
+            group.box.setVisible(earlier)
+        if not found:
+            self.nothing_found.setText(NOTHING_FOUND.format(text.strip()))
+            colour = self._tokens.text2 if self._tokens.contrast else self._tokens.text3
+            self._nothing_icon.setPixmap(eg.glyph(eg.SEARCH, colour).pixmap(QSize(40, 40), self.devicePixelRatioF()))
+        self._nothing.setVisible(not found)
+        self._scroll.verticalScrollBar().setValue(0)
+
+    def shown(self) -> list[str]:
+        """The settings shown now, by their titles."""
+        return [each.title for group in self._groups for each in group.rows if each.line.isVisibleTo(self)]
 
     def _on_new_password(self) -> None:
         self.password_label.setText(self._new_password())
@@ -545,6 +730,11 @@ class SettingsDialog(QDialog):
         for painted in self.findChildren(QWidget):
             if isinstance(painted, (eg.ToggleSwitch, eg.Swatch, eg.Segmented)):
                 painted.update()
+        dim = k.text2 if k.contrast else k.text3  # high contrast's dim colour is for what is unavailable
+        self._search_icon.setIcon(eg.glyph(eg.SEARCH, dim))
+        self._clear.setIcon(eg.glyph(eg.CLEAR, k.text2))
+        if self.search.text():
+            self._filter(self.search.text())  # the empty state's icon in the new colours
 
     def refresh(self) -> None:
         """The choices as they are now (they may have changed while it was closed)."""

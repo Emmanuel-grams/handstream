@@ -239,12 +239,21 @@ def main():
         airplay.show_settings()
         pump(0.4)
         dialog = airplay._settings_dialog
+        dialog.search.clearFocus()  # no caret blinking in the pictures
+        pump(0.1)
         settings_shot = grab(dialog)
         page = dialog._page
         tall = page.heightForWidth(page.width())  # rows that wrap are as tall as the width makes them
         page.resize(page.width(), tall if tall > 0 else page.sizeHint().height())
         pump(0.2)
-        save(grab(page), "settings")
+        header, body = grab(dialog._header), grab(page)  # the title and the search stay above what scrolls
+        whole = QImage(body.width(), header.height() + body.height(), QImage.Format.Format_ARGB32_Premultiplied)
+        whole.fill(dialog.palette().window().color())
+        painter = QPainter(whole)
+        painter.drawImage(0, 0, header)
+        painter.drawImage(0, header.height(), body)
+        painter.end()
+        save(whole, "settings")
         dialog.close()
 
         # the menu in the notification area, as it is with AirPlay waiting

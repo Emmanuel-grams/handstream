@@ -103,6 +103,10 @@ Close the window and Handstream keeps running in the notification area, ready fo
 The gear at the top of the connect page, the gear at the bottom of the rail, or **Settings…** in the
 notification area. Every choice takes effect at once, with a switch, in groups on cards.
 
+**Search settings** at the top (Ctrl+F) shows only the settings whose words match, with their groups'
+headings. Everyday words work too, like "startup", "dark mode" or "color". Esc empties it, and Enter
+goes to the first match.
+
 - **Keep running when the window is closed** (on): in the notification area. When it's off, closing
   the window quits.
 - **Go to the notification area when mirroring stops** (on). When it's off, the window stays open.
@@ -299,6 +303,8 @@ through.
   automatically while that switch is on, including anything sensitive you copy.
 - **Not logged:** screen contents, keystrokes, clipboard, the password. The log is
   `%LOCALAPPDATA%\Handstream\handstream.log`; the settings are `%APPDATA%\Handstream\Handstream.ini`.
+  The log notes each start and end, why it ended, and any error Handstream didn't handle, so a start
+  with Windows that went wrong shows there.
 - **Starting with Windows** is one value under your own `HKCU\…\Run` key, only when you turn it on; the
   uninstaller removes it.
 - **The packages are pinned.** `requirements.lock` lists 44 packages with the SHA-256 of each file. All

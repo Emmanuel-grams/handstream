@@ -14,8 +14,8 @@ import sys
 from dataclasses import dataclass
 from typing import Optional
 
-from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen
+from PySide6.QtCore import QEasingCurve, QPoint, QRect, QRectF, QSize, Qt, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QIconEngine, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractButton, QFrame, QHBoxLayout, QToolButton, QWidget
 
 from . import fonts, theme
@@ -129,7 +129,7 @@ def tokens(t: theme.Theme) -> Tokens:
 
 
 _SHEET = """
-QDialog, QWidget#page { background: @window; }
+QDialog, QWidget#page, QWidget#header { background: @window; }
 QWidget { color: @text; font-family: "@font"; font-size: 13px; }
 QToolTip { background: @raised; color: @text; border: none; padding: 5px 8px; }
 QScrollArea { background: transparent; border: none; }
@@ -144,6 +144,11 @@ QLabel[type="heading"] { color: @text2; font-weight: 600; }
 QLabel[type="caption"] { color: @text2; font-size: 11px; }
 QLabel:disabled, QLabel[type="caption"]:disabled { color: @text3; }
 QLabel#password { font-family: "Cascadia Mono", Consolas; font-size: 22px; font-weight: 600; }
+QLabel[type="subtitle"] { font-size: 15px; font-weight: 600; }
+QLabel[type="secondary"] { color: @text2; }
+QLineEdit { background: @field; color: @text; border: 1px solid @border; border-radius: 6px; padding: 4px 8px; min-height: 20px; selection-background-color: @selection; selection-color: @selectionText; }
+QLineEdit:hover { border-color: @borderHover; }
+QLineEdit:focus { border-color: @accent; }
 QFrame#card { background: @panel; border: 1px solid @line; border-radius: 10px; }
 QFrame#hline { background: @line; max-height: 1px; min-height: 1px; border: none; }
 QPushButton { background: @raised; color: @text; border: 1px solid @border; border-radius: 6px; padding: 5px 14px; min-height: 18px; }
@@ -181,7 +186,9 @@ def style_sheet(k: Tokens) -> str:
         "@text2": k.text2, "@text3": k.text3, "@text": k.text,
         "@accentHover": k.accent_hover, "@accent": k.accent, "@onAccent": k.on_accent,
         "@segment": k.pressed if k.contrast else blend(k.field, k.text, 0.13 if k.dark else 0.10),
-        "@scrollHover": alpha(k.text, 0.34), "@scroll": alpha(k.text, 0.18),
+        "@scrollHover": alpha(k.text, 0.34), "@scroll": alpha(k.text, 0.18), "@field": k.field,
+        "@selectionText": k.on_accent if k.contrast else k.text,
+        "@selection": k.accent if k.contrast else blend(k.field, k.accent, 0.42 if k.dark else 0.30),
     }
     sheet = (_SHEET + (_CONTRAST_EXTRA if k.contrast else "")).replace("@font", fonts.family())
     for name in sorted(values, key=len, reverse=True):  # @text2 before @text
@@ -203,7 +210,7 @@ def palette(k: Tokens, base: QPalette) -> QPalette:
         (role.Window, k.window), (role.WindowText, k.text), (role.Base, k.field), (role.Text, k.text),
         (role.Button, k.raised), (role.ButtonText, k.text), (role.Link, k.accent_text), (role.LinkVisited, k.accent_text),
         (role.Highlight, k.accent), (role.HighlightedText, k.on_accent), (role.ToolTipBase, k.raised),
-        (role.ToolTipText, k.text),
+        (role.ToolTipText, k.text), (role.PlaceholderText, k.text3),
     ):
         pal.setColor(r, c)
     for r in (role.WindowText, role.Text, role.ButtonText):
@@ -240,6 +247,53 @@ def hline() -> QFrame:
     line = QFrame()
     line.setObjectName("hline")
     return line
+
+
+SEARCH, CLEAR = 0xE721, 0xE711  # Segoe Fluent Icons: the magnifier, and the cross
+
+
+def icon_family() -> str:
+    families = QFontDatabase.families()
+    return "Segoe Fluent Icons" if "Segoe Fluent Icons" in families else "Segoe MDL2 Assets"
+
+
+class _Glyph(QIconEngine):
+    """A Segoe Fluent Icons glyph in one colour, sharp at any size and scale. Painted without
+    sub-pixel smoothing, which gives glyphs colour fringes."""
+
+    def __init__(self, glyph: int, colour: QColor) -> None:
+        super().__init__()
+        self._glyph, self._colour = glyph, QColor(colour)
+
+    def clone(self) -> "_Glyph":
+        return _Glyph(self._glyph, self._colour)
+
+    def paint(self, painter: QPainter, rect: QRect, mode: QIcon.Mode, state: QIcon.State) -> None:
+        font = QFont(icon_family())
+        font.setPixelSize(max(1, min(rect.width(), rect.height())))
+        font.setStyleStrategy(QFont.StyleStrategy(QFont.StyleStrategy.NoFontMerging | QFont.StyleStrategy.NoSubpixelAntialias))
+        painter.save()
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        painter.setFont(font)
+        painter.setPen(self._colour)
+        painter.drawText(QRectF(rect).adjusted(-4, -4, 4, 4), Qt.AlignmentFlag.AlignCenter, chr(self._glyph))
+        painter.restore()
+
+    def pixmap(self, size: QSize, mode: QIcon.Mode, state: QIcon.State) -> QPixmap:
+        return self.scaledPixmap(size, mode, state, 1.0)
+
+    def scaledPixmap(self, size: QSize, mode: QIcon.Mode, state: QIcon.State, scale: float) -> QPixmap:
+        pixmap = QPixmap(round(size.width() * scale), round(size.height() * scale))
+        pixmap.setDevicePixelRatio(scale)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        self.paint(painter, QRect(QPoint(0, 0), size), mode, state)
+        painter.end()
+        return pixmap
+
+
+def glyph(code: int, colour: QColor) -> QIcon:
+    return QIcon(_Glyph(code, colour))
 
 
 class Painted:

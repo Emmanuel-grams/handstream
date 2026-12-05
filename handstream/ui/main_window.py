@@ -456,6 +456,7 @@ class MainWindow(QMainWindow):
         self._setup_size, self._setup_maximized, self._setup_kept = SETUP_SIZE, False, False
         self._closing = False  # once closed, the connection's last news must not bring it back
         self._quitting = False  # closing quits, whatever the settings say
+        self.ended_for_windows = False  # Windows ended the session: nothing waits
         self._in_tray = False  # hidden in the notification area, ready for the phone
         self._paused = False  # the cable connection stopped while hidden; it starts again on opening
         self._restarting = False  # this window restarted the connection: its stream ending is no news
@@ -2120,6 +2121,15 @@ class MainWindow(QMainWindow):
         else:
             self._shut_down()
 
+    def end_for_windows(self) -> None:
+        """Windows is signing out, restarting or shutting down. It waits for an answer, so the window
+        closes at once and the phone connection isn't waited for."""
+        if self._closing:
+            return
+        logger.info("Windows is ending the session, so Handstream closes")
+        self.ended_for_windows = True
+        self.quit()
+
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self._quitting and not self._closing and self._can_hide() and close_to_tray(self._settings):
             event.ignore()
@@ -2143,7 +2153,7 @@ class MainWindow(QMainWindow):
             self._settings_dialog.close()
         if self._tray is not None:
             self._tray.hide()
-        self._session.stop()
+        self._session.stop(wait=not self.ended_for_windows)
         self._worker.shutdown(wait=False, cancel_futures=True)
         self.view.cleanup()
         self.closed.emit()

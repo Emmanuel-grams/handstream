@@ -214,11 +214,15 @@ class Session(QObject):
         self._thread.start()
         self._ready.wait(10)
 
-    def stop(self) -> None:
-        self.stop_recording(wait=True)
+    def stop(self, wait: bool = True) -> None:
+        """Stop the phone connection. Without ``wait`` it goes on stopping on its own thread: for when
+        Windows ends the session and the window must answer at once."""
+        self.stop_recording(wait=True)  # a recording is always finished
         loop, task = self._loop, self._task
         if loop is not None and task is not None and not loop.is_closed():
             loop.call_soon_threadsafe(task.cancel)
+        if not wait:
+            return
         if self._thread is not None:
             self._thread.join(timeout=10)
         if self._decoder is not None:
