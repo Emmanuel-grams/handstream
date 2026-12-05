@@ -285,8 +285,8 @@ through.
   `%LOCALAPPDATA%\Handstream\updates`, and it is started only if it has exactly that size and
   fingerprint; otherwise it is thrown away. A release without the signature isn't offered at all, so
   someone who got into the GitHub account still couldn't update anyone's Handstream. The installer
-  runs as your user, as when you install by hand, and earlier downloads are removed. (Version 0.2.4
-  checks only GitHub's fingerprint; every release since 0.1.0 carries a signature.)
+  runs as your user, as when you install by hand, and earlier downloads are removed. Versions before
+  0.2.5 don't check signatures, so their installers are no longer on GitHub.
 - **Checking an installer by hand:** compare `Get-FileHash Handstream-Setup-<version>.exe` with the
   SHA-256 in the release's notes, and, from source,
   `.venv\Scripts\python.exe tools\sign_release.py check Handstream-Setup-<version>.exe` with the `.sig`
