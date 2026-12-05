@@ -193,7 +193,8 @@ _EXTRAS_SHOWN = (
         UPDATES,
         "Tell me when there is a new version",
         f"Once a day the installed {APP_NAME} asks GitHub for the newest version's number, and nothing else. "
-        "When there is one, Update now downloads it from GitHub, checks it and installs it.",
+        f"When there is one, Update now downloads it from GitHub, checks that {APP_NAME}'s key signed it "
+        "and installs it.",
     ),
 )
 

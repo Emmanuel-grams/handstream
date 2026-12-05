@@ -6,7 +6,7 @@ through them the code for the phone, AirPlay and the captures. build.ps1 runs it
 The installed app has no console, so it writes "ok", or what failed, to the file. It returns 0 or 1.
 Version 0.1.0 shipped without a piece that the phone's code looks up when it loads, and only showed it
 once a phone was connected; this finds such a gap while building. It also loads the window's typeface,
-EG Tessel, when the build put it in.
+EG Tessel, when the build put it in, and checks a known signature the way updates are checked.
 """
 
 import importlib
@@ -30,9 +30,23 @@ def run(report: str) -> int:
     if len(names) < _AT_LEAST:
         failed.append(f"only {len(names)} parts of Handstream were found: {names}")
     family = _typeface(failed)
-    lines = [f"{len(names)} parts of Handstream loaded; the window's words are in {family}"] + (failed or ["ok"])
+    signatures = _signatures(failed)
+    lines = [f"{len(names)} parts of Handstream loaded; the window's words are in {family}; {signatures}"] + (failed or ["ok"])
     Path(report).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return 1 if failed else 0
+
+
+def _signatures(failed: list) -> str:
+    """Updates are installed only with a signature by Handstream's key; without the code that checks
+    one, no update could be installed."""
+    from handstream.core import updates
+
+    try:
+        updates.self_check()
+    except Exception:
+        failed.append(f"update signatures can't be checked:\n{traceback.format_exc()}")
+        return "update signatures can't be checked"
+    return f"updates are checked against key {', '.join(updates.RELEASE_KEYS)}"
 
 
 def _typeface(failed: list) -> str:

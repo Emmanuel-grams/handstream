@@ -173,8 +173,9 @@ In the settings, under **Extras**. Each one is off until you turn it on, except 
 - **Tell me when there is a new version** (on). Once a day the installed app asks GitHub for the newest
   version's number (see [Safety](#safety)). A new version is announced once, in a message, and stays
   on the connect page, in the settings and in the notification area's menu. **Check now** asks at
-  once. **Update now** downloads the new installer from GitHub, checks it, closes Handstream, installs
-  over it and opens it again as it was, keeping your settings and shortcuts. While the phone is
+  once. **Update now** downloads the new installer from GitHub, checks that it is signed with
+  Handstream's key, closes Handstream, installs over it and opens it again as it was, keeping your
+  settings and shortcuts. While the phone is
   mirroring, it waits for you to click **Install now**. Nothing is downloaded or installed until you
   click: that stays your choice.
 
@@ -275,12 +276,22 @@ through.
   points to the newest release. It says only `Handstream/<version>` about itself, sends nothing about
   the PC or the phone, follows nothing and downloads nothing. GitHub sees the PC's internet address, as
   any website does. A copy run from its source code never asks by itself.
-- **Update now downloads only from the release on GitHub, and checks it first.** It asks GitHub's API
-  about that version's release, downloads `Handstream-Setup-<version>.exe` from it over HTTPS
-  (following only GitHub's own file servers) into `%LOCALAPPDATA%\Handstream\updates`, and starts it
-  only if it has exactly the size and SHA-256 fingerprint GitHub gives for it; otherwise it is thrown
-  away. The installer runs as your user, as when you install by hand, and earlier downloads are
-  removed.
+- **Update now installs only what Handstream's key signed.** It asks GitHub's API about that version's
+  release and fetches the installer's signature, `Handstream-Setup-<version>.exe.sig`, from it. The
+  signature must be by Handstream's release key (Ed25519; its public half is in
+  `handstream/core/updates.py`) and name exactly that version's installer with its size and SHA-256
+  fingerprint, and GitHub's own size and fingerprint for the installer must be the same. Only then is
+  the installer downloaded, over HTTPS and following only GitHub's own file servers, into
+  `%LOCALAPPDATA%\Handstream\updates`, and it is started only if it has exactly that size and
+  fingerprint; otherwise it is thrown away. A release without the signature isn't offered at all, so
+  someone who got into the GitHub account still couldn't update anyone's Handstream. The installer
+  runs as your user, as when you install by hand, and earlier downloads are removed. (Version 0.2.4
+  checks only GitHub's fingerprint; every release since 0.1.0 carries a signature.)
+- **Checking an installer by hand:** compare `Get-FileHash Handstream-Setup-<version>.exe` with the
+  SHA-256 in the release's notes, and, from source,
+  `.venv\Scripts\python.exe tools\sign_release.py check Handstream-Setup-<version>.exe` with the `.sig`
+  beside it. Handstream's release key is `45f92cb1eb4353f1`,
+  `9wxe7ijTzG6+gyDgRv/IOQETNS2gJ7gyyXdBQTX6en8=`.
 - **Recordings and screenshots stay on this PC**, in `Videos\Handstream` and `Pictures\Handstream`.
 - **Ctrl+Alt+H (an extra) is Windows' own shortcut service:** Windows tells Handstream when those keys
   are pressed. Nothing watches the keyboard.
@@ -323,7 +334,11 @@ From source, AirPlay mode uses the UxPlay build under `D:\phoneshare-tools` (MSY
 without the change above.
 
 To build the installer, install the build tools once (hash-checked, like everything else), then run
-`build.ps1`. It makes `dist\Handstream` and `releases\Handstream-Setup-<version>.exe` (with Inno Setup 7).
+`build.ps1`. It makes `dist\Handstream` and `releases\Handstream-Setup-<version>.exe` (with Inno Setup 7),
+and signs the installer with Handstream's release key when this PC has it
+(`%USERPROFILE%\Handstream signing key`, or the file `HANDSTREAM_SIGNING_KEY` names; see
+`tools\sign_release.py`). The key is never in this repository; installed copies take an update only
+with its signature.
 
 ```
 .venv\Scripts\python.exe -m pip install --no-deps --only-binary :all: --require-hashes -r requirements-build.lock

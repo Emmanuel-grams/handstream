@@ -4,13 +4,19 @@ Once a day it asks GitHub one thing: where the project's "latest release" page l
 page whose address ends in the newest version's number. Nothing about this PC or the phone is sent and
 nothing is downloaded: the window only says that the new version is there.
 
-Only when the user asks for the update does it ask GitHub about that version's installer, download it
-from the release and check it against the size and SHA-256 fingerprint GitHub gives for it. Only an
-installer that matches both is started. It installs over this copy and opens it again.
+Only when the user asks for the update does it ask GitHub about that version's installer and its
+signature. The signature, made with Handstream's own key (tools/sign_release.py), must name exactly
+that version's installer, with its size and SHA-256 fingerprint; GitHub's own size and fingerprint for
+it must be the same. Then the installer is downloaded from the release, and only an installer with that
+size and fingerprint is started. It installs over this copy and opens it again.
+
+So a release is installed only if Handstream's key signed it: someone who got into the GitHub account
+could publish one, but couldn't sign it.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -26,11 +32,19 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from PySide6.QtCore import QObject, QStandardPaths, Signal
 
 from .. import __version__
 
 logger = logging.getLogger(__name__)
+
+# The public half of the key that signs Handstream's installers (Ed25519), by its name: the start of its
+# SHA-256. Its private half is kept by Handstream's maker, never in this repository.
+RELEASE_KEYS: dict[str, str] = {
+    "45f92cb1eb4353f1": "9wxe7ijTzG6+gyDgRv/IOQETNS2gJ7gyyXdBQTX6en8=",  # made 2026-12-05
+}
 
 RELEASES = "https://github.com/Emmanuel-grams/handstream/releases"
 LATEST = RELEASES + "/latest"
@@ -41,11 +55,27 @@ _REDIRECTS = (301, 302, 303, 307, 308)
 DOWNLOAD_HOSTS = frozenset({"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"})
 _MOST = 1 << 30  # bytes; an installer is about 120 MB
 _ANSWER_MOST = 1 << 20  # bytes of GitHub's answer about a release
+_SIGNATURE_MOST = 4096  # bytes; a signature file is about 300
 _CHUNK = 1 << 16
+SIGNATURE_HEADER = "Handstream release signature"
+_BY_HAND = "Don't install it by hand."
+# RFC 8032, section 7.1, test 1: a known signature, to show that signatures can be checked at all.
+_KNOWN_KEY = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+_KNOWN_SIGNATURE = (
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+)
 
 
 class UpdateError(Exception):
     """Something about the update is not as it should be. The message is in words for the window."""
+
+    page_helps = True  # GitHub's release page is still a way round
+
+
+class SignatureError(UpdateError):
+    """The release isn't signed with Handstream's key. Then GitHub's page is no way round either."""
+
+    page_helps = False
 
 
 class UpdateCancelled(Exception):
@@ -75,6 +105,63 @@ def installer_name(version: str) -> str:
 
 def installer_url(version: str) -> str:
     return f"{RELEASES}/download/v{version}/{installer_name(version)}"
+
+
+def signature_name(version: str) -> str:
+    return installer_name(version) + ".sig"
+
+
+def signature_url(version: str) -> str:
+    return installer_url(version) + ".sig"
+
+
+def key_id(public: bytes) -> str:
+    """A key's name: the start of its SHA-256."""
+    return hashlib.sha256(public).hexdigest()[:16]
+
+
+def signed_text(key: str, version: str, size: int, sha256: str) -> bytes:
+    """What a signature covers: this version's installer by its name, size and SHA-256, and the key."""
+    return (
+        f"{SIGNATURE_HEADER}\nkey: {key}\nversion: {version}\nfile: {installer_name(version)}\n"
+        f"size: {size}\nsha256: {sha256}\n"
+    ).encode("ascii")
+
+
+def check_signature(signature: bytes, version: str, size: int, sha256: str) -> str:
+    """Check that a signature file is a signature by one of RELEASE_KEYS of exactly this version's
+    installer, with this size and SHA-256. Returns the key's name; raises SignatureError.
+
+    The file is the signed text and a last line, ``signature: <Ed25519 signature in base64>``."""
+    wrong = SignatureError(f"Version {version}'s signature doesn't match it, so it can't be trusted. {_BY_HAND}")
+    lines = signature.split(b"\n")
+    if len(lines) != 8 or lines[7] != b"" or not lines[1].startswith(b"key: ") or not lines[6].startswith(b"signature: "):
+        raise wrong
+    key = lines[1][len(b"key: ") :].decode("ascii", "replace")
+    if key not in RELEASE_KEYS:
+        raise SignatureError(f"Version {version} isn't signed with Handstream's key, so it can't be trusted. {_BY_HAND}")
+    text = signed_text(key, version, size, sha256)
+    if b"\n".join(lines[:6]) + b"\n" != text:
+        raise wrong
+    try:
+        public = Ed25519PublicKey.from_public_bytes(base64.b64decode(RELEASE_KEYS[key], validate=True))
+        public.verify(base64.b64decode(lines[6][len(b"signature: ") :], validate=True), text)
+    except (ValueError, InvalidSignature) as error:
+        raise wrong from error
+    return key
+
+
+def self_check() -> None:
+    """Raises if signatures can't be checked: a known signature fails, or a key in RELEASE_KEYS isn't
+    one or isn't under its own name. The built app runs this in its self-test (handstream/selftest.py)."""
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(_KNOWN_KEY)).verify(bytes.fromhex(_KNOWN_SIGNATURE), b"")
+    if not RELEASE_KEYS:
+        raise ValueError("there is no release key")
+    for key, public in RELEASE_KEYS.items():
+        raw = base64.b64decode(public, validate=True)
+        Ed25519PublicKey.from_public_bytes(raw)
+        if key_id(raw) != key:
+            raise ValueError(f"release key {key} is under another key's name")
 
 
 def _agent() -> dict[str, str]:
@@ -136,8 +223,9 @@ class Installer:
 
 
 def find_installer(version: str, timeout: float = 15.0) -> Installer:
-    """Ask GitHub about the version's release: its installer's size and SHA-256. Raises UpdateError
-    when the release isn't a finished, public one with exactly the installer expected."""
+    """Ask GitHub about the version's release: its installer's size and SHA-256, and the installer's
+    signature. Raises UpdateError when the release isn't a finished, public one with exactly the
+    installer expected, and SignatureError unless Handstream's key signed that installer."""
     if parse_version(version) is None:
         raise UpdateError(f"{version} is not a version number.")
     request = urllib.request.Request(
@@ -173,7 +261,33 @@ def find_installer(version: str, timeout: float = 15.0) -> Installer:
     match = re.fullmatch(r"sha256:([0-9a-f]{64})", str(asset.get("digest") or ""))
     if match is None:
         raise UpdateError(f"GitHub gives no SHA-256 fingerprint for {name}, so it can't be checked.")
-    return Installer(version, installer_url(version), size, match.group(1))
+    sha256 = match.group(1)
+    key = check_signature(_signature(release, version, timeout), version, size, sha256)
+    logger.info("%s is signed with key %s", name, key)
+    return Installer(version, installer_url(version), size, sha256)
+
+
+def _signature(release: dict, version: str, timeout: float) -> bytes:
+    """The installer's signature file, from its usual place on the release."""
+    name = signature_name(version)
+    asset = next((a for a in release.get("assets") or () if isinstance(a, dict) and a.get("name") == name), None)
+    if asset is None:
+        raise SignatureError(f"Version {version} isn't signed with Handstream's key, so it can't be trusted. {_BY_HAND}")
+    size = asset.get("size")
+    if (
+        asset.get("state") != "uploaded"
+        or asset.get("browser_download_url") != signature_url(version)
+        or not isinstance(size, int)
+        or isinstance(size, bool)
+        or not 0 < size <= _SIGNATURE_MOST
+    ):
+        raise SignatureError(f"Version {version}'s signature is not in its usual place, so it can't be trusted. {_BY_HAND}")
+    request = urllib.request.Request(signature_url(version), headers=_agent())
+    with urllib.request.build_opener(_GitHubOnly).open(request, timeout=timeout) as response:
+        signature = response.read(_SIGNATURE_MOST + 1)
+    if len(signature) > _SIGNATURE_MOST:
+        raise SignatureError(f"Version {version}'s signature doesn't match it, so it can't be trusted. {_BY_HAND}")
+    return signature
 
 
 def download(
@@ -184,7 +298,7 @@ def download(
     timeout: float = 30.0,
 ) -> Path:
     """Download the installer into the folder, and keep it only if it has the size and SHA-256
-    GitHub gave. Returns where it is."""
+    GitHub gave and its signature names (find_installer). Returns where it is."""
     if urlparse(installer.url).hostname != "github.com" or not installer.url.startswith("https://"):
         raise UpdateError("The installer's address is not GitHub's.")
     folder.mkdir(parents=True, exist_ok=True)
@@ -287,7 +401,7 @@ class UpdateDownloader(QObject):
 
     progress = Signal(int, int)  # bytes so far, of
     finished = Signal(object)  # Path
-    failed = Signal(str)
+    failed = Signal(str, bool)  # in words; whether GitHub's release page is still a way round
 
     def __init__(self, find=find_installer, fetch=download, folder: Optional[Path] = None) -> None:  # type: ignore[no-untyped-def]
         super().__init__()
@@ -343,12 +457,12 @@ class UpdateDownloader(QObject):
         except UpdateError as exc:
             logger.warning("update to %s: %s", version, exc)
             self._busy = False
-            self.failed.emit(str(exc))
+            self.failed.emit(str(exc), exc.page_helps)
             return
         except Exception as exc:  # the network, the disk
             logger.warning("update to %s: %s: %s", version, type(exc).__name__, exc)
             self._busy = False
-            self.failed.emit(_in_words(exc))
+            self.failed.emit(_in_words(exc), True)
             return
         self._busy = False
         self.finished.emit(path)
@@ -370,20 +484,29 @@ __all__ = [
     "DOWNLOAD_HOSTS",
     "Installer",
     "RELEASES",
+    "RELEASE_KEYS",
+    "SIGNATURE_HEADER",
+    "SignatureError",
     "UpdateCancelled",
     "UpdateChecker",
     "UpdateDownloader",
     "UpdateError",
+    "check_signature",
     "download",
     "due",
     "find_installer",
     "installer_name",
     "installer_url",
     "is_newer",
+    "key_id",
     "latest_version",
     "parse_version",
     "release_page",
     "remove_installers",
     "run_installer",
+    "self_check",
+    "signature_name",
+    "signature_url",
+    "signed_text",
     "updates_folder",
 ]

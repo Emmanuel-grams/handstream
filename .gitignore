@@ -8,6 +8,10 @@ build/
 dist/
 releases/
 
+# the release signing key lives outside the repository (tools/sign_release.py); never let one in
+*.key
+*.pem
+
 # made on each PC by setup.cmd; they hold this PC's paths
 *.lnk
 

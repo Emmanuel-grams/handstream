@@ -486,6 +486,19 @@ class ExtrasTests(unittest.TestCase):
         self.until(lambda: self.installers, what="the installer")
         self.assertEqual(self.downloads, ["99.0.0", "99.0.0"])
 
+    def test_a_release_without_handstreams_signature_is_not_offered(self) -> None:
+        window = self.make_window()
+        window.show()
+        dialog = self.find_new_version(window)
+        problem = "Version 99.0.0 isn't signed with Handstream's key, so it can't be trusted. Don't install it by hand."
+        self.download_problem = updates.SignatureError(problem)
+        self.go_on.set()
+        dialog.check_button.click()
+        self.until(lambda: dialog.check_button.text() == "Try again", what="the failure")
+        self.assertEqual(dialog.update_status.text(), f"The update didn't download. {problem}")  # no link to it
+        self.assertEqual(window._setup.update_text.text(), f"The update to version 99.0.0 didn't download. {problem}")
+        self.assertEqual(self.installers, [])
+
     def test_turning_it_off_stops_the_download(self) -> None:
         window = self.make_window()
         window.show()

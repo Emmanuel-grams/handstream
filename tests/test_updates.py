@@ -1,9 +1,11 @@
 """Telling an installed copy about a new version: what is asked, and what the answer means."""
 
+import base64
 import email.message
 import hashlib
 import io
 import json
+import shutil
 import subprocess
 import tempfile
 import time
@@ -13,6 +15,8 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from PySide6.QtCore import QCoreApplication
 
 from handstream.core import updates
@@ -20,6 +24,27 @@ from handstream.core import updates
 APP = QCoreApplication.instance() or QCoreApplication([])
 INSTALLER = b"MZ" + bytes(range(256)) * 300  # stands in for Handstream-Setup-9.1.0.exe
 DIGEST = hashlib.sha256(INSTALLER).hexdigest()
+
+
+def raw(key: Ed25519PrivateKey) -> bytes:
+    return key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
+KEY = Ed25519PrivateKey.generate()  # stands in for Handstream's key
+KEY_ID = updates.key_id(raw(KEY))
+OTHER_KEY = Ed25519PrivateKey.generate()  # someone else's
+
+
+def signature(version: str = "9.1.0", size: int = len(INSTALLER), sha256: str = DIGEST, key=KEY, name=None) -> bytes:  # type: ignore[no-untyped-def]
+    """A signature file as tools/sign_release.py writes it."""
+    text = updates.signed_text(name or updates.key_id(raw(key)), version, size, sha256)
+    return text + b"signature: " + base64.b64encode(key.sign(text)) + b"\n"
+
+
+def with_our_key(test: unittest.TestCase) -> None:
+    patcher = mock.patch.dict(updates.RELEASE_KEYS, {KEY_ID: base64.b64encode(raw(KEY)).decode()}, clear=True)
+    patcher.start()
+    test.addCleanup(patcher.stop)
 
 
 def redirect_to(location: str, code: int = 302) -> mock.Mock:
@@ -54,6 +79,17 @@ class VersionTests(unittest.TestCase):
 
     def test_release_page(self) -> None:
         self.assertEqual(updates.release_page("0.2.0"), "https://github.com/Emmanuel-grams/handstream/releases/tag/v0.2.0")
+
+
+class ReleaseKeyTests(unittest.TestCase):
+    def test_handstreams_key_is_in(self) -> None:
+        updates.self_check()  # a known signature checks out; each key is one, under its own name
+        self.assertEqual(len(updates.RELEASE_KEYS), 1)
+
+    def test_a_key_under_another_name_is_caught(self) -> None:
+        with mock.patch.dict(updates.RELEASE_KEYS, {KEY_ID: base64.b64encode(raw(OTHER_KEY)).decode()}, clear=True):
+            with self.assertRaises(ValueError):
+                updates.self_check()
 
 
 class LatestVersionTests(unittest.TestCase):
@@ -97,7 +133,14 @@ def release(version: str = "9.1.0", **changes) -> dict:  # type: ignore[no-untyp
         "browser_download_url": f"https://github.com/Emmanuel-grams/handstream/releases/download/v{version}/Handstream-Setup-{version}.exe",
     }
     asset.update(changes.pop("asset", {}))
-    answer = {"tag_name": f"v{version}", "draft": False, "prerelease": False, "assets": [asset]}
+    signed = {
+        "name": f"Handstream-Setup-{version}.exe.sig",
+        "state": "uploaded",
+        "size": 300,
+        "browser_download_url": f"https://github.com/Emmanuel-grams/handstream/releases/download/v{version}/Handstream-Setup-{version}.exe.sig",
+    }
+    signed.update(changes.pop("signature", {}))
+    answer = {"tag_name": f"v{version}", "draft": False, "prerelease": False, "assets": [asset, signed]}
     answer.update(changes)
     return answer
 
@@ -109,20 +152,72 @@ def answering(body: bytes) -> mock.Mock:
     return opener
 
 
+def github(answer: bytes, signed: bytes) -> mock.Mock:
+    """An opener that answers as GitHub does: about the release from the API, and with the signature
+    file from the release."""
+    opener = mock.Mock()
+
+    def open_(request, timeout=None):  # type: ignore[no-untyped-def]
+        body = signed if request.full_url.endswith(".sig") else answer
+        response = mock.MagicMock()
+        response.__enter__.return_value = io.BytesIO(body)
+        return response
+
+    opener.open.side_effect = open_
+    return opener
+
+
 class FindInstallerTests(unittest.TestCase):
-    def find(self, answer, version: str = "9.1.0") -> updates.Installer:  # type: ignore[no-untyped-def]
+    def setUp(self) -> None:
+        with_our_key(self)
+
+    def find(self, answer, version: str = "9.1.0", signed: bytes = b"") -> updates.Installer:  # type: ignore[no-untyped-def]
         body = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
-        self.opener = answering(body)
-        with mock.patch.object(updates.urllib.request, "build_opener", return_value=self.opener):
+        self.opener = github(body, signed or signature())
+        with mock.patch.object(updates.urllib.request, "build_opener", return_value=self.opener) as self.build:
             return updates.find_installer(version)
 
     def test_the_installer_as_github_describes_it(self) -> None:
         found = self.find(release())
         self.assertEqual(found, updates.Installer("9.1.0", updates.installer_url("9.1.0"), len(INSTALLER), DIGEST))
-        request = self.opener.open.call_args.args[0]
-        self.assertEqual(request.full_url, "https://api.github.com/repos/Emmanuel-grams/handstream/releases/tags/v9.1.0")
-        self.assertEqual(request.get_method(), "GET")
-        self.assertEqual(set(request.headers), {"User-agent", "Accept", "X-github-api-version"})  # nothing about this PC
+        about, signed = (call.args[0] for call in self.opener.open.call_args_list)
+        self.assertEqual(about.full_url, "https://api.github.com/repos/Emmanuel-grams/handstream/releases/tags/v9.1.0")
+        self.assertEqual(about.get_method(), "GET")
+        self.assertEqual(set(about.headers), {"User-agent", "Accept", "X-github-api-version"})  # nothing about this PC
+        # The signature comes from the release, like the installer: only from GitHub's file servers.
+        self.assertEqual(signed.full_url, updates.signature_url("9.1.0"))
+        self.assertEqual(set(signed.headers), {"User-agent"})
+        self.assertEqual([call.args for call in self.build.call_args_list], [(updates._Stay,), (updates._GitHubOnly,)])
+
+    def test_only_a_release_signed_with_handstreams_key(self) -> None:
+        changed = bytearray(signature())
+        changed[-5] ^= 1  # one character of the signature
+        for why, answer, signed in (
+            ("no signature", release(assets=[release()["assets"][0]]), b""),
+            ("the signature elsewhere", release(signature={"browser_download_url": "https://example.com/x.sig"}), b""),
+            ("half uploaded", release(signature={"state": "starter"}), b""),
+            ("a signature far too big", release(signature={"size": 5000}), b""),
+            ("an answer far too big", release(), signature() + b"x" * 5000),
+            ("of another version", release(), signature(version="9.0.0")),
+            ("of another installer", release(), signature(sha256="0" * 64)),
+            ("of another size", release(), signature(size=len(INSTALLER) - 1)),
+            ("GitHub's fingerprint isn't the signed one", release(asset={"digest": "sha256:" + "1" * 64}), b""),
+            ("by someone else's key", release(), signature(key=OTHER_KEY)),
+            ("by someone else's key, under ours", release(), signature(key=OTHER_KEY, name=KEY_ID)),
+            ("changed", release(), bytes(changed)),
+            ("Windows' line ends", release(), signature().replace(b"\n", b"\r\n")),
+            ("a line more", release(), signature() + b"note: hi\n"),
+            ("not a signature", release(), b"<html>Not Found</html>"),
+        ):
+            with self.subTest(why), self.assertRaises(updates.SignatureError) as caught:
+                self.find(answer, signed=signed)
+            self.assertFalse(caught.exception.page_helps)  # GitHub's page is no way round then
+            self.assertIn("can't be trusted. Don't install it by hand.", str(caught.exception))
+
+    def test_the_signature_checked(self) -> None:
+        self.assertEqual(updates.check_signature(signature(), "9.1.0", len(INSTALLER), DIGEST), KEY_ID)
+        with self.assertRaises(updates.SignatureError):
+            updates.check_signature(signature(), "9.1.1", len(INSTALLER), DIGEST)
 
     def test_anything_unexpected_is_refused(self) -> None:
         for why, answer in (
@@ -158,6 +253,7 @@ class FindInstallerTests(unittest.TestCase):
 class DownloadTests(unittest.TestCase):
     def setUp(self) -> None:
         self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
         self.installer = updates.Installer("9.1.0", updates.installer_url("9.1.0"), len(INSTALLER), DIGEST)
 
     def fetch(self, body: bytes, installer=None, cancelled=lambda: False) -> Path:  # type: ignore[no-untyped-def]
@@ -226,12 +322,13 @@ class RunInstallerTests(unittest.TestCase):
 class UpdateDownloaderTests(unittest.TestCase):
     def run_it(self, fetch) -> tuple[list, list, list]:  # type: ignore[no-untyped-def]
         folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
         found = updates.Installer("9.1.0", updates.installer_url("9.1.0"), 1000, DIGEST)
         downloader = updates.UpdateDownloader(find=lambda version: found, fetch=fetch, folder=folder)
         progress, finished, failed = [], [], []
         downloader.progress.connect(lambda *a: progress.append(a))
         downloader.finished.connect(finished.append)
-        downloader.failed.connect(failed.append)
+        downloader.failed.connect(lambda *a: failed.append(a))
         self.assertTrue(downloader.start("9.1.0"))
         self.assertFalse(downloader.start("9.1.0"))  # one at a time
         end = time.monotonic() + 5
@@ -253,17 +350,19 @@ class UpdateDownloaderTests(unittest.TestCase):
         self.assertEqual(len(progress), 101)
 
     def test_failed_in_words(self) -> None:
-        for problem, words in (
-            (updates.UpdateError("The download stopped before the end."), "The download stopped before the end."),
-            (urllib.error.URLError("no route"), "GitHub couldn't be reached just now."),
-            (TimeoutError(), "GitHub couldn't be reached just now."),
+        unsigned = "Version 9.1.0 isn't signed with Handstream's key, so it can't be trusted. Don't install it by hand."
+        for problem, words, page_helps in (
+            (updates.UpdateError("The download stopped before the end."), "The download stopped before the end.", True),
+            (urllib.error.URLError("no route"), "GitHub couldn't be reached just now.", True),
+            (TimeoutError(), "GitHub couldn't be reached just now.", True),
+            (updates.SignatureError(unsigned), unsigned, False),
         ):
             def fetch(*_args, problem=problem):  # type: ignore[no-untyped-def]
                 raise problem
 
             with self.subTest(words):
                 _, finished, failed = self.run_it(fetch)
-                self.assertEqual((finished, failed), ([], [words]))
+                self.assertEqual((finished, failed), ([], [(words, page_helps)]))
 
 
 if __name__ == "__main__":

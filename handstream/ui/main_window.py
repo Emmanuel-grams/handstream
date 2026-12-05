@@ -488,6 +488,7 @@ class MainWindow(QMainWindow):
         self._update_progress: Optional[int] = None  # percent, while downloading
         self._update_ready: Optional[Path] = None  # the downloaded and checked installer
         self._update_error = ""
+        self._update_page_helps = True  # whether GitHub's release page is offered after a failure
         self._updated_note = ""  # the update that was just installed, for a moment
         self.setWindowTitle(APP_NAME)
 
@@ -1742,10 +1743,12 @@ class MainWindow(QMainWindow):
             self._update_progress = min(100, done * 100 // size)
             self._show_update()
 
-    def _on_update_failed(self, problem: str) -> None:
+    def _on_update_failed(self, problem: str, page_helps: bool = True) -> None:
+        """page_helps is False when the release isn't signed with Handstream's key: then GitHub's page
+        is not offered as a way round."""
         if self._new_version is None:
             return  # turned off meanwhile
-        self._update_progress, self._update_error = None, problem
+        self._update_progress, self._update_error, self._update_page_helps = None, problem, page_helps
         self._show_update()
         if not self._closing and (not self.isVisible() or self._in_tray or self._phase is Phase.STREAMING):
             self._tell(f"{APP_NAME} {self._new_version} didn't download", problem)
@@ -1779,6 +1782,7 @@ class MainWindow(QMainWindow):
             logger.warning("the installer for %s didn't start: %s", version, exc)
             self._settings.remove(UPDATE_INSTALLING)
             self._update_ready, self._update_error = None, f"The installer didn't start: {exc.strerror or exc}."
+            self._update_page_helps = True
             self._show_update()
             return
         self.quit()
@@ -1834,8 +1838,9 @@ class MainWindow(QMainWindow):
             page_text, page_button = f"Version {version} is ready to install.", "Install now"
             button, tray = "Install now", f"Install version {version}"
         elif self._update_error:
-            page = release_page(version)
-            text = f'The update didn\'t download. {self._update_error} <a href="{page}">Get it from GitHub</a>'
+            text = f"The update didn't download. {self._update_error}"
+            if self._update_page_helps:
+                text += f' <a href="{release_page(version)}">Get it from GitHub</a>'
             page_text = f"The update to version {version} didn't download. {self._update_error}"
             page_button = "Try again"
             button, tray = "Try again", f"Update to version {version}"

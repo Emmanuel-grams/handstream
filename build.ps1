@@ -86,3 +86,13 @@ if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
 $setup = "$root\releases\Handstream-Setup-$version.exe"
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
 Write-Host ("Installer: {0}  ({1:N0} MB)`nSHA-256:   {2}" -f $setup, ((Get-Item $setup).Length / 1MB), $hash)
+
+# Its signature, which goes on the release beside it: Handstream 0.2.5 and later install an update only
+# with one (tools\sign_release.py). The private key is never in the repository.
+$key = if ($env:HANDSTREAM_SIGNING_KEY) { $env:HANDSTREAM_SIGNING_KEY } else { Join-Path $env:USERPROFILE "Handstream signing key\handstream-release.key" }
+if (Test-Path $key) {
+    & $py "$root\tools\sign_release.py" sign $setup --key $key
+    if ($LASTEXITCODE -ne 0) { throw "signing the installer failed" }
+} else {
+    Write-Warning "Not signed: there is no signing key at $key. Installed copies won't take this installer as an update."
+}
